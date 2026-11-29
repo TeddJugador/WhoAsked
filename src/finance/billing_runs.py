@@ -376,8 +376,41 @@ class BillingRuns:
         due: str,
         now: datetime,
     ) -> bool:
+        """Issues one invoice; False if an earlier (or concurrent) attempt already did."""
+        for _ in range(5):
+            try:
+                self.dynamodb.transact_write_items(
+                    TransactItems=self._invoice_items(sid, run, draft, currency, due, now)
+                )
+                return True
+            except ClientError as exc:
+                if exc.response["Error"]["Code"] != "TransactionCanceledException":
+                    raise
+            current = get(
+                self.dynamodb, self.table, run_pk(sid, run["runId"]), f"DRAFT#{draft['studentId']}"
+            )
+            if current and current.get("issuedAt"):
+                return False  # issued by an earlier, interrupted attempt
+            # Otherwise the account balance changed under us (a payment): re-read, retry.
+        raise RuntimeError("the account kept changing while issuing; retry the run")
+
+    def _invoice_items(
+        self,
+        sid: str,
+        run: dict[str, Any],
+        draft: dict[str, Any],
+        currency: str,
+        due: str,
+        now: datetime,
+    ) -> list[dict[str, Any]]:
         student_id, net = draft["studentId"], draft["netMinor"]
+        pk = account_pk(sid, student_id)
         inv = invoice_id(run["runId"], student_id)
+        account = get(self.dynamodb, self.table, pk, "META")
+        balance = int(account.get("balanceMinor", 0)) if account else 0
+        # A negative balance is credit (an earlier overpayment): this invoice uses it first.
+        from_credit = min(max(0, -balance), net)
+        outstanding = net - from_credit
         invoice: dict[str, Any] = {
             "invoiceId": inv,
             "studentId": student_id,
@@ -388,13 +421,13 @@ class BillingRuns:
             "grossMinor": draft["grossMinor"],
             "discountMinor": draft["discountMinor"],
             "amountMinor": net,
-            "outstandingMinor": net,
+            "outstandingMinor": outstanding,
             "currency": currency,
             "dueDate": due,
             "issuedAt": iso_ms(now),
-            "invoiceStatus": "OPEN" if net > 0 else "PAID",
+            "invoiceStatus": "OPEN" if outstanding > 0 else "PAID",
         }
-        if net > 0:  # OpenInvoicesByDueDate: the overdue job's index (sparse)
+        if outstanding > 0:  # OpenInvoicesByDueDate: the overdue job's index (sparse)
             invoice["GSI1PK"] = f"SCHOOL#{sid}#OPEN_INVOICES"
             invoice["GSI1SK"] = f"{due}#{inv}"
         event = new_event(
@@ -415,35 +448,36 @@ class BillingRuns:
             },
             now=now,
         )
-        items = [
+        if account:
+            account_update = {
+                "UpdateExpression": "SET balanceMinor = :new",
+                "ConditionExpression": "balanceMinor = :seen",  # a payment may be allocating
+                "ExpressionAttributeValues": to_item({":new": balance + net, ":seen": balance}),
+            }
+        else:
+            account_update = {
+                "UpdateExpression": (
+                    "SET balanceMinor = :new, accountId = :aid, studentId = :sid, currency = :ccy"
+                ),
+                "ConditionExpression": "attribute_not_exists(PK)",
+                "ExpressionAttributeValues": to_item(
+                    {
+                        ":new": net,
+                        ":aid": account_id(student_id),
+                        ":sid": student_id,
+                        ":ccy": currency,
+                    }
+                ),
+            }
+        items: list[dict[str, Any]] = [
             {
                 "Put": {
                     "TableName": self.table,
-                    "Item": {
-                        **key(account_pk(sid, student_id), f"INVOICE#{inv}"),
-                        **to_item(invoice),
-                    },
+                    "Item": {**key(pk, f"INVOICE#{inv}"), **to_item(invoice)},
                     "ConditionExpression": "attribute_not_exists(PK)",
                 }
             },
-            {
-                "Update": {
-                    "TableName": self.table,
-                    "Key": key(account_pk(sid, student_id), "META"),
-                    "UpdateExpression": (
-                        "SET accountId = if_not_exists(accountId, :aid), studentId = :sid, "
-                        "currency = if_not_exists(currency, :ccy) ADD balanceMinor :net"
-                    ),
-                    "ExpressionAttributeValues": to_item(
-                        {
-                            ":aid": account_id(student_id),
-                            ":sid": student_id,
-                            ":ccy": currency,
-                            ":net": net,
-                        }
-                    ),
-                }
-            },
+            {"Update": {"TableName": self.table, "Key": key(pk, "META"), **account_update}},
             {
                 "Update": {
                     "TableName": self.table,
@@ -455,10 +489,24 @@ class BillingRuns:
             },
             outbox_put(self.table, event, now),
         ]
-        try:
-            self.dynamodb.transact_write_items(TransactItems=items)
-        except ClientError as exc:
-            if exc.response["Error"]["Code"] == "TransactionCanceledException":
-                return False  # issued by an earlier, interrupted attempt
-            raise
-        return True
+        if from_credit:
+            items.append(
+                {
+                    "Put": {
+                        "TableName": self.table,
+                        "Item": {
+                            **key(pk, f"ALLOCATION#CREDIT#{inv}"),
+                            **to_item(
+                                {
+                                    "invoiceId": inv,
+                                    "amountMinor": from_credit,
+                                    "source": "CREDIT",
+                                    "createdAt": iso_ms(now),
+                                }
+                            ),
+                        },
+                        "ConditionExpression": "attribute_not_exists(PK)",
+                    }
+                }
+            )
+        return items

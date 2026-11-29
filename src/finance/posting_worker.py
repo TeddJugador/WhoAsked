@@ -15,7 +15,7 @@ statuses and reason codes, never amounts (payroll postings are salaries).
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -50,11 +50,15 @@ class PostingWorker:
     metrics: MetricsSink
     logger: Logger
     now: Callable[[], datetime] = lambda: datetime.now(UTC)
+    # Called with every settled posting, including on redelivery, so a follow-up that
+    # crashed (e.g. allocating a payment) is completed by the retry. Must be idempotent.
+    on_settled: Callable[[Posting, PostingStatus], None] | None = None
 
     def process(self, school_id: str, posting_id: str) -> PostingStatus:
         posting = self._load(school_id, posting_id)
         if posting.status is not PostingStatus.PENDING:
             self.logger.info("posting already settled", status=str(posting.status))
+            self._follow_up(posting, posting.status)
             return posting.status
 
         outcome = self.ledger.transfer(posting.transfer())  # unavailable -> raises, SQS retries
@@ -110,9 +114,10 @@ class PostingWorker:
             if exc.response["Error"]["Code"] != "TransactionCanceledException":
                 raise
             # Another delivery recorded the outcome first: report what it recorded.
-            settled = self._load(school_id, posting_id).status
-            self.logger.info("posting settled concurrently", status=str(settled))
-            return settled
+            settled = self._load(school_id, posting_id)
+            self.logger.info("posting settled concurrently", status=str(settled.status))
+            self._follow_up(settled, settled.status)
+            return settled.status
 
         if reason:
             self.metrics.count("PostingRejected", {"Reason": reason})
@@ -122,7 +127,13 @@ class PostingWorker:
         else:
             self.metrics.count("PostingPosted")
             self.logger.info("posting posted", ledger_outcome=outcome.value)
+        # Hand over the posting as recorded now (status and reason), not as it was loaded.
+        self._follow_up(replace(posting, status=status, reason_code=reason), status)
         return status
+
+    def _follow_up(self, posting: Posting, status: PostingStatus) -> None:
+        if self.on_settled is not None:
+            self.on_settled(posting, status)
 
     def _load(self, school_id: str, posting_id: str) -> Posting:
         item = self.dynamodb.get_item(

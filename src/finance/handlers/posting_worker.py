@@ -20,6 +20,7 @@ from aws_lambda_powertools.utilities.typing import LambdaContext
 from finance.ledger.http import HttpLedger
 from finance.ledger.secrets import load_signing_key
 from finance.metrics import PowertoolsMetrics
+from finance.payments import Payments
 from finance.posting_worker import PostingWorker
 from finance.postings import POSTING_ITEM_TYPE
 
@@ -49,12 +50,17 @@ def posting_reference(body: str) -> tuple[str, str]:
 def worker() -> PostingWorker:
     env = os.environ
     secret_name = env["LEDGER_SIGNING_SECRET_NAME"]
+    dynamodb = boto3.client("dynamodb")
+    payments = Payments(dynamodb, env["FINANCE_TABLE_NAME"], env["FINANCE_AUDIT_TABLE_NAME"])
     return PostingWorker(
-        dynamodb=boto3.client("dynamodb"),
+        dynamodb=dynamodb,
         table_name=env["FINANCE_TABLE_NAME"],
         ledger=HttpLedger(env["LEDGER_API_URL"], key_loader=lambda: load_signing_key(secret_name)),
         metrics=PowertoolsMetrics(),
         logger=logger,
+        on_settled=lambda posting, status: logger.info(
+            "follow-up", outcome=payments.on_posting_settled(posting, status)
+        ),
     )
 
 

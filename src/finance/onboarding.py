@@ -123,6 +123,13 @@ def onboard(
         },
     )
 
+    # The registry scheduled jobs (e.g. overdue reminders) use to find every school.
+    _put_if_absent(
+        dynamodb,
+        finance_table,
+        {"PK": {"S": "SCHOOLS"}, "SK": {"S": school_id}, "onboardedAt": {"S": stamp}},
+    )
+
     before = {"accounts": sorted(result.existing_accounts), "config": not result.config_created}
     after = {"accounts": sorted(result.existing_accounts + result.created_accounts), "config": True}
     result.audit_key = f"{stamp}#{new_id()}"

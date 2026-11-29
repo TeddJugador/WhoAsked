@@ -76,6 +76,7 @@ def test_worker_permissions_are_exactly_these(synthesized: Synthesized) -> None:
     assert set(by_sid) == {"WriteOwnLogs", "LedgerSigningKey", "Postings", "FinanceKey"}
     assert set(as_list(by_sid["Postings"]["Action"])) == {
         "dynamodb:GetItem",
+        "dynamodb:Query",  # allocating a settled payment reads the account's invoices
         "dynamodb:UpdateItem",
         "dynamodb:PutItem",
     }

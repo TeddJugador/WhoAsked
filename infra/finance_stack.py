@@ -86,6 +86,7 @@ class FinanceStack(Stack):
             user_pool=user_pool,
             user_pool_clients=user_pool_clients,
             cors_allowed_origins=cors_allowed_origins,
+            ops_topic=ops_alerts_topic,
         )
         self.alarms = FinanceAlarms(
             self,

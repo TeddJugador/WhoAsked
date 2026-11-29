@@ -82,6 +82,9 @@ class Posting:
     status: PostingStatus = PostingStatus.PENDING
     reason_code: str | None = None
     version: int = 1
+    # What the posting settles, so its outcome can be handed back (e.g. allocation).
+    payment_id: str | None = None
+    student_id: str | None = None
 
     def __post_init__(self) -> None:
         prefix = f"{self.school_id}:"
@@ -141,6 +144,8 @@ def new_posting_put(table_name: str, posting: Posting, now: datetime) -> dict[st
                 "createdAt": {"S": stamp},
                 "updatedAt": {"S": stamp},
                 **status_index(posting.school_id, PostingStatus.PENDING, stamp, posting.posting_id),
+                **({"paymentId": {"S": posting.payment_id}} if posting.payment_id else {}),
+                **({"studentId": {"S": posting.student_id}} if posting.student_id else {}),
             },
             # Deterministic IDs: a second posting for the same business change is refused.
             "ConditionExpression": "attribute_not_exists(PK)",
@@ -159,4 +164,6 @@ def parse_posting(item: dict[str, Any]) -> Posting:
         status=PostingStatus(item["status"]["S"]),
         reason_code=item.get("reasonCode", {}).get("S"),
         version=int(item["version"]["N"]),
+        payment_id=item.get("paymentId", {}).get("S"),
+        student_id=item.get("studentId", {}).get("S"),
     )

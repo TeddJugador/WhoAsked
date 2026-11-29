@@ -226,6 +226,7 @@ def test_inbound_rules(synthesized: Synthesized) -> None:
     rules = {
         r["Properties"]["Name"]: r["Properties"]
         for r in resources_of_type(synthesized.finance_json, "AWS::Events::Rule").values()
+        if "EventPattern" in r["Properties"]  # event rules; schedules are tested elsewhere
     }
     assert set(rules) == {"finance-records-events", "finance-fee-schedule-imports"}
     records = rules["finance-records-events"]["EventPattern"]

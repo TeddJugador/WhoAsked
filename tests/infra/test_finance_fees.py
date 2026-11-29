@@ -96,10 +96,12 @@ def test_worker_and_consumer_cannot_write_audit_records(synthesized: Synthesized
     for handler in (
         "finance.handlers.billing_worker.handler",
         "finance.handlers.event_consumer.handler",
+        "finance.handlers.overdue_job.handler",
+        "finance.handlers.posting_worker.handler",
     ):
         allows = _allows(template, handler)
         assert audit not in json.dumps(allows), handler
-        assert set(allows) >= {"FinanceData", "FinanceKey"}
+        assert "FinanceKey" in allows
 
 
 def test_consumer_reads_only_fee_schedule_files(synthesized: Synthesized) -> None:
@@ -150,3 +152,30 @@ def test_billing_worker_has_room_for_a_whole_school(synthesized: Synthesized) ->
 
 def test_api_url_output(synthesized: Synthesized) -> None:
     assert "FinanceApiUrl" in synthesized.finance_json["Outputs"]
+
+
+def test_overdue_job_runs_daily_and_alarms(synthesized: Synthesized) -> None:
+    template = synthesized.finance_json
+    (rule,) = [
+        r["Properties"]
+        for r in resources_of_type(template, "AWS::Events::Rule").values()
+        if r["Properties"].get("Name") == "finance-overdue-daily"
+    ]
+    assert rule["ScheduleExpression"] == "cron(0 5 * * ? *)"  # 07:00 in Malawi and South Africa
+    alarms = {
+        a["Properties"]["AlarmName"]
+        for a in resources_of_type(template, "AWS::CloudWatch::Alarm").values()
+    }
+    assert "finance-overdue-job-failed" in alarms
+    allows = _allows(template, "finance.handlers.overdue_job.handler")
+    assert as_list(allows["OpenInvoicesIndex"]["Action"]) == ["dynamodb:Query"]
+    resource = json.dumps(allows["OpenInvoicesIndex"]["Resource"])
+    assert "/index/OpenInvoicesByDueDate" in resource
+    assert "/index/*" not in resource  # one index, no wildcard
+
+
+def test_posting_worker_knows_the_audit_table_by_name_only(synthesized: Synthesized) -> None:
+    env = _function(synthesized.finance_json, "finance.handlers.posting_worker.handler")[
+        "Environment"
+    ]["Variables"]
+    assert "FINANCE_AUDIT_TABLE_NAME" in env  # access is covered by the audit-write test above

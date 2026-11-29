@@ -206,8 +206,14 @@ class LedgerPostings(Construct):
             ),
             iam.PolicyStatement(
                 sid="Postings",
-                # Read the posting; record the outcome (and an outbox item) in one transaction.
-                actions=["dynamodb:GetItem", "dynamodb:UpdateItem", "dynamodb:PutItem"],
+                # Read the posting; record the outcome (and an outbox item) in one transaction;
+                # then allocate a settled payment (reads the account's invoices).
+                actions=[
+                    "dynamodb:GetItem",
+                    "dynamodb:Query",
+                    "dynamodb:UpdateItem",
+                    "dynamodb:PutItem",
+                ],
                 resources=[table.table_arn],
             ),
             iam.PolicyStatement(
@@ -234,6 +240,7 @@ class LedgerPostings(Construct):
             log_group=self.log_group,
             environment={
                 "FINANCE_TABLE_NAME": table.table_name,
+                "FINANCE_AUDIT_TABLE_NAME": audit_table.table_name,  # a name only: no write access
                 "LEDGER_API_URL": config.ledger_api_url,
                 "LEDGER_SIGNING_SECRET_NAME": config.ledger_signing_secret_name,
                 "POWERTOOLS_SERVICE_NAME": SERVICE_NAME,

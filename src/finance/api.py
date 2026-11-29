@@ -29,8 +29,10 @@ from finance.fees.model import (
     GradeFees,
 )
 from finance.identity import Caller, Unauthenticated, caller_from
+from finance.payments import PaymentError, Payments
 from finance.store import (
     DynamoClient,
+    account_pk,
     audit_put,
     get,
     key,
@@ -84,6 +86,8 @@ class FinanceApi:
             "POST /fees/billing-runs": (BURSAR, self.create_run),
             "GET /fees/billing-runs/{runId}/preview": (READERS, self.preview),
             "POST /fees/billing-runs/{runId}/issue": (BURSAR, self.issue),
+            "POST /fees/payments": (BURSAR, self.record_payment),
+            "GET /fees/accounts/{studentId}/statement": (READERS, self.statement),
         }
         try:
             caller = caller_from(event)
@@ -100,7 +104,7 @@ class FinanceApi:
             return response(400, {"error": "INVALID_JSON"})
         except FeeError as exc:
             return response(400, {"error": "INVALID_FEE_DATA", "detail": str(exc)})
-        except BillingRunError as exc:
+        except (BillingRunError, PaymentError) as exc:
             return response(exc.status, {"error": exc.code})
         except ApiError as exc:
             return response(
@@ -449,3 +453,89 @@ class FinanceApi:
         self._runs().request_issue(caller.school_id, run_id, caller.sub)
         self.start_worker({"action": "issue", "schoolId": caller.school_id, "runId": run_id})
         return response(202, {"runId": run_id, "status": "ISSUING"})
+
+    # --- payments and statements -----------------------------------------------------------
+
+    def record_payment(self, caller: Caller, path: dict[str, str], body: Any) -> dict[str, Any]:  # noqa: ANN401
+        if not isinstance(body, dict) or not isinstance(body.get("studentId"), str):
+            raise ApiError(
+                400,
+                "INVALID_PAYMENT",
+                "studentId, method, amountMinor, receivedOn, externalReference",
+            )
+        payment_id = Payments(
+            self.dynamodb, self.table, self.audit_table, now=self.now
+        ).record_manual(
+            caller.school_id,
+            body["studentId"],
+            method=body.get("method", ""),
+            amount_minor=body.get("amountMinor"),  # type: ignore[arg-type]  # validated there
+            received_on=body.get("receivedOn", ""),
+            external_reference=body.get("externalReference", ""),
+            actor=caller.sub,
+        )
+        return response(202, {"paymentId": payment_id, "status": "PENDING_LEDGER"})
+
+    def statement(self, caller: Caller, path: dict[str, str], body: Any) -> dict[str, Any]:  # noqa: ANN401
+        """Invoices, payments and allocations in date order, with the balance. For a
+        withdrawn student this is their final statement (spec 5.5)."""
+        student_id = path.get("studentId", "")
+        items = query_all(self.dynamodb, self.table, account_pk(caller.school_id, student_id))
+        meta = next((i for i in items if i["SK"] == "META"), None)
+        if meta is None:
+            raise ApiError(404, "NOT_FOUND")  # also for another school's student
+        entries: list[dict[str, Any]] = []
+        for item in items:
+            if item["SK"].startswith("INVOICE#"):
+                entries.append(
+                    {
+                        "date": item["issuedAt"][:10],
+                        "type": "INVOICE",
+                        "invoiceId": item["invoiceId"],
+                        "termCode": item["termCode"],
+                        "amountMinor": item["amountMinor"],
+                        "outstandingMinor": item["outstandingMinor"],
+                        "dueDate": item["dueDate"],
+                        "status": item["invoiceStatus"],
+                    }
+                )
+            elif item["SK"].startswith("PAYMENT#"):
+                entries.append(
+                    {
+                        "date": item["receivedOn"],
+                        "type": "PAYMENT",
+                        "paymentId": item["paymentId"],
+                        "method": item["method"],
+                        "amountMinor": item["amountMinor"],
+                        "status": item["paymentStatus"],
+                    }
+                )
+            elif item["SK"].startswith("ALLOCATION#"):
+                entries.append(
+                    {
+                        "date": item["createdAt"][:10],
+                        "type": "ALLOCATION",
+                        "invoiceId": item["invoiceId"],
+                        "source": item["source"],
+                        "amountMinor": item["amountMinor"],
+                    }
+                )
+        order = {"INVOICE": 0, "PAYMENT": 1, "ALLOCATION": 2}
+        entries.sort(key=lambda e: (e["date"], order[e["type"]]))
+        balance = int(meta.get("balanceMinor", 0))
+        student = (
+            get(self.dynamodb, self.table, f"SCHOOL#{caller.school_id}#STUDENTS", student_id) or {}
+        )
+        return response(
+            200,
+            {
+                "studentId": student_id,
+                "accountId": meta.get("accountId"),
+                "currency": meta.get("currency"),
+                "balanceMinor": balance,  # negative: credit
+                "creditMinor": max(0, -balance),
+                "active": bool(student.get("active", True)),
+                "final": student.get("active") is False,
+                "entries": entries,
+            },
+        )

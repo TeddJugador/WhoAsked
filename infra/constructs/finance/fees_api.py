@@ -15,13 +15,18 @@ from aws_cdk import Acknowledgment, Duration, RemovalPolicy, Validations
 from aws_cdk import aws_apigatewayv2 as apigw
 from aws_cdk import aws_apigatewayv2_authorizers as authorizers
 from aws_cdk import aws_apigatewayv2_integrations as integrations
+from aws_cdk import aws_cloudwatch as cloudwatch
+from aws_cdk import aws_cloudwatch_actions as cw_actions
 from aws_cdk import aws_cognito as cognito
 from aws_cdk import aws_dynamodb as dynamodb
+from aws_cdk import aws_events as events
+from aws_cdk import aws_events_targets as targets
 from aws_cdk import aws_iam as iam
 from aws_cdk import aws_kms as kms
 from aws_cdk import aws_lambda as lambda_
 from aws_cdk import aws_lambda_event_sources as sources
 from aws_cdk import aws_logs as logs
+from aws_cdk import aws_sns as sns
 from aws_cdk import aws_sqs as sqs
 from constructs import Construct
 
@@ -41,7 +46,10 @@ ROUTES = (
     ("/fees/billing-runs", apigw.HttpMethod.POST),
     ("/fees/billing-runs/{runId}/preview", apigw.HttpMethod.GET),
     ("/fees/billing-runs/{runId}/issue", apigw.HttpMethod.POST),
+    ("/fees/payments", apigw.HttpMethod.POST),
+    ("/fees/accounts/{studentId}/statement", apigw.HttpMethod.GET),
 )
+OVERDUE_SCHEDULE = events.Schedule.cron(minute="0", hour="5")  # 07:00 in Malawi and South Africa
 FINANCE_DATA_ACTIONS = (
     "dynamodb:GetItem",
     "dynamodb:Query",
@@ -67,6 +75,7 @@ class FeesApi(Construct):
         user_pool: cognito.IUserPool,
         user_pool_clients: Sequence[cognito.IUserPoolClient],
         cors_allowed_origins: Sequence[str],
+        ops_topic: sns.ITopic,
     ) -> None:
         super().__init__(scope, construct_id)
 
@@ -235,11 +244,58 @@ class FeesApi(Construct):
             sources.SqsEventSource(inbound_queue, batch_size=10, report_batch_item_failures=True)
         )
 
+        # --- overdue reminders: daily ------------------------------------------------------------
+        self.overdue_role = role(
+            "OverdueRole", "finance overdue job: reminders for unpaid invoices"
+        )
+        self.overdue_job = function(
+            "OverdueJob",
+            "finance.handlers.overdue_job.handler",
+            self.overdue_role,
+            Duration.minutes(5),
+            512,
+            {"POWERTOOLS_SERVICE_NAME": "finance-overdue-job"},
+        )
+        self.overdue_role.add_to_policy(
+            iam.PolicyStatement(
+                sid="OpenInvoicesIndex",
+                actions=["dynamodb:Query"],
+                resources=[f"{table.table_arn}/index/OpenInvoicesByDueDate"],
+            )
+        )
+        events.Rule(
+            self,
+            "OverdueSchedule",
+            rule_name="finance-overdue-daily",
+            description="Daily overdue reminders",
+            schedule=OVERDUE_SCHEDULE,
+            targets=[targets.LambdaFunction(self.overdue_job, retry_attempts=2)],
+        )
+        overdue_alarm = cloudwatch.Alarm(
+            self,
+            "OverdueJobFailed",
+            alarm_name="finance-overdue-job-failed",
+            alarm_description=(
+                "The daily overdue job failed: reminders weren't sent. "
+                "Check its logs; it is safe to re-run."
+            ),
+            metric=self.overdue_job.metric_errors(
+                period=Duration.hours(1), statistic=cloudwatch.Stats.SUM
+            ),
+            threshold=0,
+            comparison_operator=cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+            evaluation_periods=1,
+            treat_missing_data=cloudwatch.TreatMissingData.NOT_BREACHING,
+        )
+        overdue_alarm.add_alarm_action(cw_actions.SnsAction(ops_topic))
+        overdue_alarm.add_ok_action(cw_actions.SnsAction(ops_topic))
+
         ingestion = nag_resource_label(self, ingestion_bucket_arn)
         for fn_role, extra in (
             (self.worker_role, ()),
             (self.api_role, ()),
             (self.consumer_role, (ingestion,)),
+            (self.overdue_role, ()),
         ):
             acks = [Acknowledgment(id="AwsSolutions-IAM5[Resource::*]", reason=XRAY_REASON)]
             for label in extra:
