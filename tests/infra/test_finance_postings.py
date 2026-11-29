@@ -108,7 +108,16 @@ def test_worker_settings(synthesized: Synthesized) -> None:
     assert env["LEDGER_API_URL"] == "https://abc123defg.execute-api.us-east-1.amazonaws.com"
     assert env["LEDGER_SIGNING_SECRET_NAME"] == LEDGER_SECRET  # a name; the key is read at runtime
     assert env["POWERTOOLS_SERVICE_NAME"] == "finance-posting-worker"
-    (mapping,) = resources_of_type(template, "AWS::Lambda::EventSourceMapping").values()
+    queue_id = next(
+        k
+        for k, q in resources_of_type(template, "AWS::SQS::Queue").items()
+        if q["Properties"]["QueueName"] == "ledger-postings"
+    )
+    (mapping,) = [
+        m
+        for m in resources_of_type(template, "AWS::Lambda::EventSourceMapping").values()
+        if queue_id in json.dumps(m["Properties"]["EventSourceArn"])
+    ]
     assert mapping["Properties"]["BatchSize"] == 1
     assert mapping["Properties"]["FunctionResponseTypes"] == ["ReportBatchItemFailures"]
     assert mapping["Properties"]["ScalingConfig"] == {"MaximumConcurrency": 2}

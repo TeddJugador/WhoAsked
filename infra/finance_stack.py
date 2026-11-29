@@ -7,6 +7,7 @@ alarms. The API, fees and payroll arrive with the later phases.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ from constructs import Construct
 
 from infra.constructs.dependencies_layer import DependenciesLayer
 from infra.constructs.finance.alarms import FinanceAlarms
+from infra.constructs.finance.fees_api import FeesApi
 from infra.constructs.finance.inbox import FinanceInbox
 from infra.constructs.finance.outbox_pipe import OutboxPipe
 from infra.constructs.finance.postings import LedgerPostings
@@ -37,6 +39,8 @@ class FinanceStack(Stack):
         ops_alerts_topic: sns.ITopic,
         user_pool: cognito.IUserPool,
         layer_asset_path: str | Path,
+        user_pool_clients: Sequence[cognito.IUserPoolClient] = (),
+        cors_allowed_origins: Sequence[str] = (),
         **kwargs: Any,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -70,6 +74,19 @@ class FinanceStack(Stack):
             event_bus=event_bus,
             layer=self.dependencies_layer,
         )
+        self.fees = FeesApi(
+            self,
+            "Fees",
+            table=self.tables.finance,
+            audit_table=self.tables.audit,
+            key=self.tables.key,
+            layer=self.dependencies_layer,
+            inbound_queue=self.inbox.queue,
+            ingestion_bucket_arn=bucket_arn_for_name(self, ingestion_bucket_name(self)),
+            user_pool=user_pool,
+            user_pool_clients=user_pool_clients,
+            cors_allowed_origins=cors_allowed_origins,
+        )
         self.alarms = FinanceAlarms(
             self,
             "Alarms",
@@ -101,6 +118,7 @@ class FinanceStack(Stack):
 
         self.alarms.add_posting_rejected_alarm(topic=ops_alerts_topic)
 
+        CfnOutput(self, "FinanceApiUrl", value=self.fees.url)
         CfnOutput(self, "FinanceTableName", value=self.tables.finance.table_name)
         CfnOutput(self, "FinanceAuditTableName", value=self.tables.audit.table_name)
         CfnOutput(self, "LedgerPostingsQueueUrl", value=self.postings.queue.queue_url)

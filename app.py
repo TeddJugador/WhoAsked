@@ -86,6 +86,8 @@ def build_stacks(
         ops_alerts_topic=shared.ops_alerts_topic,
         user_pool=shared.user_pool,
         layer_asset_path=finance_layer_asset_path,
+        user_pool_clients=[c for c in (shared.web_client, shared.test_client) if c is not None],
+        cors_allowed_origins=knowledge_config.cors_allowed_origins,
     )
     # Reads the ingestion bucket by name (processed/fee_schedule/*), like the knowledge stack.
     finance.add_stack_dependency(ingestion)
