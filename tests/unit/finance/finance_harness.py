@@ -64,6 +64,8 @@ def _table(client: Any, name: str) -> None:
             {"AttributeName": "GSI1PK", "AttributeType": "S"},
             {"AttributeName": "GSI1SK", "AttributeType": "S"},
             {"AttributeName": "GSI2PK", "AttributeType": "S"},
+            {"AttributeName": "GSI3PK", "AttributeType": "S"},
+            {"AttributeName": "GSI3SK", "AttributeType": "S"},
         ]
         extra["GlobalSecondaryIndexes"] = [
             {
@@ -77,6 +79,14 @@ def _table(client: Any, name: str) -> None:
             {
                 "IndexName": "PaymentsByProviderReference",
                 "KeySchema": [{"AttributeName": "GSI2PK", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"},
+            },
+            {
+                "IndexName": "PayslipsByStaff",
+                "KeySchema": [
+                    {"AttributeName": "GSI3PK", "KeyType": "HASH"},
+                    {"AttributeName": "GSI3SK", "KeyType": "RANGE"},
+                ],
                 "Projection": {"ProjectionType": "ALL"},
             },
         ]

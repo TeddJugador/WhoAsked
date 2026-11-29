@@ -74,6 +74,7 @@ def test_api_permissions(synthesized: Synthesized) -> None:
         "AppendAudit",
         "StartBillingWorker",
         "PaystackKeys",  # starting online payments and checking their status
+        "OwnPayslips",  # self-service payslips, through one index
     }
     assert as_list(allows["AppendAudit"]["Action"]) == ["dynamodb:PutItem"]  # append-only
     assert allows["AppendAudit"]["Resource"] == {
@@ -251,3 +252,11 @@ def test_payment_alarms(synthesized: Synthesized) -> None:
         "finance-paystack-webhook",
         "finance-payment-sweep",
     }  # every place that verifies
+
+
+def test_api_reads_payslips_only_through_their_index(synthesized: Synthesized) -> None:
+    allows = _allows(synthesized.finance_json, "finance.handlers.api.handler")
+    assert as_list(allows["OwnPayslips"]["Action"]) == ["dynamodb:Query"]
+    resource = json.dumps(allows["OwnPayslips"]["Resource"])
+    assert "/index/PayslipsByStaff" in resource
+    assert "/index/*" not in resource

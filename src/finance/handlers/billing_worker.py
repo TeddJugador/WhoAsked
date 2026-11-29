@@ -10,6 +10,7 @@ from aws_lambda_powertools import Logger
 from aws_lambda_powertools.utilities.typing import LambdaContext
 
 from finance.billing_runs import BillingRuns
+from finance.payroll.service import Payroll
 
 logger = Logger()
 
@@ -30,4 +31,8 @@ def handler(event: dict[str, Any], context: LambdaContext) -> dict[str, Any]:
         issued = runs.issue(sid, run_id)
         logger.info("invoices issued", count=issued)
         return {"action": action, "issued": issued}
+    if action == "payroll-compute":
+        table, audit = os.environ["FINANCE_TABLE_NAME"], os.environ["FINANCE_AUDIT_TABLE_NAME"]
+        Payroll(boto3.client("dynamodb"), table, audit).compute(sid, run_id)
+        return {"action": action}
     raise ValueError(f"unknown action {action!r}")

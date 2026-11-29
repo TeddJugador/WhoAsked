@@ -168,7 +168,22 @@ class Payments:
         """Idempotent: called on every delivery of the posting's message."""
         if posting.payment_id is None or posting.student_id is None:
             return "not-a-payment"
-        sid, student_id, payment_id = posting.school_id, posting.student_id, posting.payment_id
+        return self._settle(
+            posting.school_id, posting.student_id, posting.payment_id, status, posting
+        )
+
+    def allocate_without_ledger(self, sid: str, student_id: str, payment_id: str) -> str:
+        """A salary deduction moves no cash, so there is no posting: allocate at once."""
+        return self._settle(sid, student_id, payment_id, PostingStatus.POSTED, None)
+
+    def _settle(
+        self,
+        sid: str,
+        student_id: str,
+        payment_id: str,
+        status: PostingStatus,
+        posting: Posting | None,
+    ) -> str:
         for _ in range(MAX_ATTEMPTS):
             payment = get(
                 self.dynamodb, self.table, account_pk(sid, student_id), f"PAYMENT#{payment_id}"
@@ -177,11 +192,11 @@ class Payments:
                 raise LookupError(f"payment {payment_id} is missing")
             if payment["paymentStatus"] != "PENDING_LEDGER":
                 return str(payment["paymentStatus"])  # already handled
-            items = (
-                self._allocation(sid, payment)
-                if status is PostingStatus.POSTED
-                else self._rejection(sid, payment, posting)
-            )
+            if status is PostingStatus.POSTED:
+                items = self._allocation(sid, payment)
+            else:
+                assert posting is not None  # rejections only come from the ledger
+                items = self._rejection(sid, payment, posting)
             try:
                 self.dynamodb.transact_write_items(TransactItems=items)
                 return "ALLOCATED" if status is PostingStatus.POSTED else "LEDGER_REJECTED"

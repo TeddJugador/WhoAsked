@@ -53,6 +53,22 @@ ROUTES = (
     ("/fees/accounts/{studentId}/payments/{paymentId}", apigw.HttpMethod.GET),
     ("/fees/accounts/{studentId}/payers/{guardianId}", apigw.HttpMethod.PUT),
     ("/fees/accounts/{studentId}/payers/{guardianId}/revoke", apigw.HttpMethod.POST),
+    ("/payroll/profiles/{staffId}", apigw.HttpMethod.PUT),
+    ("/payroll/deduction-rules/{ruleId}", apigw.HttpMethod.PUT),
+    ("/payroll/pay-grades/{code}", apigw.HttpMethod.PUT),
+    ("/payroll/runs", apigw.HttpMethod.POST),
+    ("/payroll/runs/{runId}", apigw.HttpMethod.GET),
+    ("/payroll/runs/{runId}/recalculate", apigw.HttpMethod.POST),
+    ("/payroll/runs/{runId}/submit", apigw.HttpMethod.POST),
+    ("/payroll/runs/{runId}/approve", apigw.HttpMethod.POST),
+    ("/payroll/runs/{runId}/reject", apigw.HttpMethod.POST),
+    ("/payroll/runs/{runId}/cancel", apigw.HttpMethod.POST),
+    ("/payroll/runs/{runId}/close", apigw.HttpMethod.POST),
+    ("/payroll/runs/{runId}/record-paid", apigw.HttpMethod.POST),
+    ("/payroll/remittances", apigw.HttpMethod.POST),
+    ("/payroll/payslips", apigw.HttpMethod.GET),
+    ("/payroll/payslips/{runId}", apigw.HttpMethod.GET),
+    ("/payroll/fee-deduction-authorisations", apigw.HttpMethod.POST),
 )
 WEBHOOK_ROUTE = "/webhooks/paystack"  # the only route without a Cognito token
 PAYMENT_SERVICES = ("finance-api", "finance-paystack-webhook", "finance-payment-sweep")
@@ -194,6 +210,13 @@ class FeesApi(Construct):
             )
 
         read_paystack_secret(self.api_role)
+        self.api_role.add_to_policy(
+            iam.PolicyStatement(
+                sid="OwnPayslips",  # self-service: a staff member's published payslips
+                actions=["dynamodb:Query"],
+                resources=[f"{table.table_arn}/index/PayslipsByStaff"],
+            )
+        )
         self.api_role.add_to_policy(
             iam.PolicyStatement(
                 sid="AppendAudit", actions=["dynamodb:PutItem"], resources=[audit_table.table_arn]
