@@ -1,0 +1,14 @@
+{
+  "_warning": "EXAMPLE VALUES ONLY: NOT REAL TAX RATES OR CONTRIBUTION RULES. They exist to make the payroll tests and demos readable. The school's accountant must configure and verify the real rules for its country before any real payroll run.",
+  "rules": [
+    {"ruleId": "EXAMPLE-PENSION-EMPLOYEE", "version": 1, "type": "PERCENT", "order": 10, "kind": "EMPLOYEE", "preTax": true,
+     "basisPoints": 750, "base": "GROSS", "capMinor": 500000, "remitTo": "Example Pension Fund"},
+    {"ruleId": "EXAMPLE-INCOME-TAX", "version": 1, "type": "BANDED", "order": 20, "kind": "EMPLOYEE", "preTax": false,
+     "bands": [{"uptoMinor": 1000000, "basisPoints": 0}, {"uptoMinor": 2500000, "basisPoints": 1800}, {"uptoMinor": null, "basisPoints": 2600}],
+     "remitTo": "Example Revenue Authority"},
+    {"ruleId": "EXAMPLE-MEDICAL", "version": 1, "type": "FIXED", "order": 30, "kind": "EMPLOYEE", "preTax": false,
+     "amountMinor": 50000, "remitTo": "Example Medical Scheme"},
+    {"ruleId": "EXAMPLE-PENSION-EMPLOYER", "version": 1, "type": "PERCENT", "order": 10, "kind": "EMPLOYER", "preTax": false,
+     "basisPoints": 1000, "base": "GROSS", "remitTo": "Example Pension Fund"}
+  ]
+}
