@@ -19,7 +19,7 @@ from constructs import Construct
 
 from infra.constructs.dependencies_layer import DependenciesLayer
 from infra.constructs.finance.alarms import FinanceAlarms
-from infra.constructs.finance.fees_api import FeesApi
+from infra.constructs.finance.fees_api import PAYMENT_SERVICES, FeesApi
 from infra.constructs.finance.inbox import FinanceInbox
 from infra.constructs.finance.outbox_pipe import OutboxPipe
 from infra.constructs.finance.postings import LedgerPostings
@@ -87,6 +87,8 @@ class FinanceStack(Stack):
             user_pool_clients=user_pool_clients,
             cors_allowed_origins=cors_allowed_origins,
             ops_topic=ops_alerts_topic,
+            paystack_secret_name=config.paystack_secret_name,
+            paystack_callback_url=config.paystack_callback_url,
         )
         self.alarms = FinanceAlarms(
             self,
@@ -118,6 +120,33 @@ class FinanceStack(Stack):
         )
 
         self.alarms.add_posting_rejected_alarm(topic=ops_alerts_topic)
+        self.alarms.add_count_alarm(
+            topic=ops_alerts_topic,
+            name="finance-payment-disputed",
+            metric_name="PaymentDisputed",
+            services=PAYMENT_SERVICES,
+            threshold=0,
+            description="Paystack's verified amount or currency didn't match a payment: it was NOT "
+            "credited. Compare the payment with Paystack's dashboard before acting.",
+        )
+        self.alarms.add_count_alarm(
+            topic=ops_alerts_topic,
+            name="finance-unknown-payment-reference",
+            metric_name="UnknownPaymentReference",
+            services=("finance-paystack-webhook",),
+            threshold=0,
+            description="Paystack reported a successful charge this service has no payment for. "
+            "Find it on Paystack's dashboard; another integration may share the account.",
+        )
+        self.alarms.add_count_alarm(
+            topic=ops_alerts_topic,
+            name="finance-webhook-signatures-rejected",
+            metric_name="WebhookSignatureRejected",
+            services=("finance-paystack-webhook",),
+            threshold=3,
+            description="Several Paystack webhooks failed signature checks: a wrong or rotated "
+            "signing secret (scripts/set_paystack_secret.py), or forged requests.",
+        )
 
         CfnOutput(self, "FinanceApiUrl", value=self.fees.url)
         CfnOutput(self, "FinanceTableName", value=self.tables.finance.table_name)

@@ -32,6 +32,7 @@ from constructs import Construct
 
 from infra.constructs.dependencies_layer import LAMBDA_ARCHITECTURE, LAMBDA_RUNTIME
 from infra.constructs.finance.inbox import CONSUMER_TIMEOUT
+from infra.constructs.finance.postings import secret_arn
 from infra.constructs.finance.roles import finance_role
 from infra.constructs.knowledge.indexer_function import nag_resource_label
 from infra.constructs.knowledge.query_api import _AccessLogs
@@ -48,7 +49,13 @@ ROUTES = (
     ("/fees/billing-runs/{runId}/issue", apigw.HttpMethod.POST),
     ("/fees/payments", apigw.HttpMethod.POST),
     ("/fees/accounts/{studentId}/statement", apigw.HttpMethod.GET),
+    ("/fees/accounts/{studentId}/payments/online", apigw.HttpMethod.POST),
+    ("/fees/accounts/{studentId}/payments/{paymentId}", apigw.HttpMethod.GET),
+    ("/fees/accounts/{studentId}/payers/{guardianId}", apigw.HttpMethod.PUT),
+    ("/fees/accounts/{studentId}/payers/{guardianId}/revoke", apigw.HttpMethod.POST),
 )
+WEBHOOK_ROUTE = "/webhooks/paystack"  # the only route without a Cognito token
+PAYMENT_SERVICES = ("finance-api", "finance-paystack-webhook", "finance-payment-sweep")
 OVERDUE_SCHEDULE = events.Schedule.cron(minute="0", hour="5")  # 07:00 in Malawi and South Africa
 FINANCE_DATA_ACTIONS = (
     "dynamodb:GetItem",
@@ -76,6 +83,8 @@ class FeesApi(Construct):
         user_pool_clients: Sequence[cognito.IUserPoolClient],
         cors_allowed_origins: Sequence[str],
         ops_topic: sns.ITopic,
+        paystack_secret_name: str,
+        paystack_callback_url: str | None,
     ) -> None:
         super().__init__(scope, construct_id)
 
@@ -165,6 +174,26 @@ class FeesApi(Construct):
                 "POWERTOOLS_SERVICE_NAME": "finance-api",
             },
         )
+        paystack_secret = secret_arn(self, paystack_secret_name)
+        paystack_env = {
+            "PAYSTACK_SECRET_NAME": paystack_secret_name,
+            "FINANCE_AUDIT_TABLE_NAME": audit_table.table_name,
+        }
+        if paystack_callback_url:
+            paystack_env["PAYSTACK_CALLBACK_URL"] = paystack_callback_url
+        for name, value in paystack_env.items():
+            self.function.add_environment(name, value)
+
+        def read_paystack_secret(fn_role: iam.Role) -> None:
+            fn_role.add_to_policy(
+                iam.PolicyStatement(
+                    sid="PaystackKeys",
+                    actions=["secretsmanager:GetSecretValue"],
+                    resources=[paystack_secret],
+                )
+            )
+
+        read_paystack_secret(self.api_role)
         self.api_role.add_to_policy(
             iam.PolicyStatement(
                 sid="AppendAudit", actions=["dynamodb:PutItem"], resources=[audit_table.table_arn]
@@ -218,6 +247,62 @@ class FeesApi(Construct):
         integration = integrations.HttpLambdaIntegration("Lambda", self.function)
         for path, method in ROUTES:
             self.api.add_routes(path=path, methods=[method], integration=integration)
+
+        # --- the Paystack webhook: authenticated by its signature, not a token ---------------
+        self.webhook_role = role("WebhookRole", "finance paystack webhook: verified payments only")
+        self.webhook = function(
+            "PaystackWebhook",
+            "finance.handlers.paystack_webhook.handler",
+            self.webhook_role,
+            Duration.seconds(30),
+            512,
+            {**paystack_env, "POWERTOOLS_SERVICE_NAME": "finance-paystack-webhook"},
+        )
+        read_paystack_secret(self.webhook_role)
+        self.webhook_role.add_to_policy(
+            iam.PolicyStatement(
+                sid="PaymentsByReference",
+                actions=["dynamodb:Query"],
+                resources=[f"{table.table_arn}/index/PaymentsByProviderReference"],
+            )
+        )
+        webhook_routes = self.api.add_routes(
+            path=WEBHOOK_ROUTE,
+            methods=[apigw.HttpMethod.POST],
+            integration=integrations.HttpLambdaIntegration("Webhook", self.webhook),
+            authorizer=apigw.HttpNoneAuthorizer(),
+        )
+        for route in webhook_routes:
+            Validations.of(route.node.default_child).acknowledge(  # type: ignore[arg-type]
+                Acknowledgment(
+                    id="AwsSolutions-APIG4",
+                    reason="Paystack can't sign in: every request's HMAC-SHA512 signature over the "
+                    "raw body is verified (constant time, 300 s replay window) before anything "
+                    "is read.",
+                )
+            )
+
+        # --- hourly sweep of online payments still pending --------------------------------------
+        self.sweep_role = role(
+            "PaymentSweepRole", "finance payment sweep: verifies pending online payments"
+        )
+        self.sweep = function(
+            "PaymentSweep",
+            "finance.handlers.payment_sweep.handler",
+            self.sweep_role,
+            Duration.minutes(5),
+            512,
+            {**paystack_env, "POWERTOOLS_SERVICE_NAME": "finance-payment-sweep"},
+        )
+        read_paystack_secret(self.sweep_role)
+        events.Rule(
+            self,
+            "PaymentSweepSchedule",
+            rule_name="finance-payment-sweep-hourly",
+            description="Verify online payments still pending (failures send no webhook)",
+            schedule=events.Schedule.rate(Duration.hours(1)),
+            targets=[targets.LambdaFunction(self.sweep, retry_attempts=2)],
+        )
 
         # --- event consumer ----------------------------------------------------------------------
         self.consumer_role = role(
@@ -296,6 +381,8 @@ class FeesApi(Construct):
             (self.api_role, ()),
             (self.consumer_role, (ingestion,)),
             (self.overdue_role, ()),
+            (self.webhook_role, ()),
+            (self.sweep_role, ()),
         ):
             acks = [Acknowledgment(id="AwsSolutions-IAM5[Resource::*]", reason=XRAY_REASON)]
             for label in extra:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from infra.constructs.finance.fees_api import ROUTES
+from infra.constructs.finance.fees_api import ROUTES, WEBHOOK_ROUTE
 from tests.infra.conftest import Synthesized, as_list, resources_of_type
 
 
@@ -37,12 +37,18 @@ def _table_id(template: dict[str, Any], name: str) -> str:
     )
 
 
-def test_every_route_needs_a_cognito_token(synthesized: Synthesized) -> None:
-    routes = resources_of_type(synthesized.finance_json, "AWS::ApiGatewayV2::Route").values()
-    keys = {r["Properties"]["RouteKey"] for r in routes}
-    assert keys == {f"{method.value} {path}" for path, method in ROUTES}
-    for route in routes:
-        assert route["Properties"]["AuthorizationType"] == "JWT", route["Properties"]["RouteKey"]
+def test_every_route_needs_a_cognito_token_except_the_webhook(synthesized: Synthesized) -> None:
+    routes = {
+        r["Properties"]["RouteKey"]: r["Properties"]
+        for r in resources_of_type(synthesized.finance_json, "AWS::ApiGatewayV2::Route").values()
+    }
+    assert set(routes) == {f"{method.value} {path}" for path, method in ROUTES} | {
+        f"POST {WEBHOOK_ROUTE}"
+    }
+    open_routes = [
+        key for key, props in routes.items() if props.get("AuthorizationType", "NONE") != "JWT"
+    ]
+    assert open_routes == [f"POST {WEBHOOK_ROUTE}"]  # Paystack's signature authenticates it
     (authorizer,) = resources_of_type(
         synthesized.finance_json, "AWS::ApiGatewayV2::Authorizer"
     ).values()
@@ -67,6 +73,7 @@ def test_api_permissions(synthesized: Synthesized) -> None:
         "FinanceKey",
         "AppendAudit",
         "StartBillingWorker",
+        "PaystackKeys",  # starting online payments and checking their status
     }
     assert as_list(allows["AppendAudit"]["Action"]) == ["dynamodb:PutItem"]  # append-only
     assert allows["AppendAudit"]["Resource"] == {
@@ -98,6 +105,8 @@ def test_worker_and_consumer_cannot_write_audit_records(synthesized: Synthesized
         "finance.handlers.event_consumer.handler",
         "finance.handlers.overdue_job.handler",
         "finance.handlers.posting_worker.handler",
+        "finance.handlers.paystack_webhook.handler",
+        "finance.handlers.payment_sweep.handler",
     ):
         allows = _allows(template, handler)
         assert audit not in json.dumps(allows), handler
@@ -179,3 +188,66 @@ def test_posting_worker_knows_the_audit_table_by_name_only(synthesized: Synthesi
         "Environment"
     ]["Variables"]
     assert "FINANCE_AUDIT_TABLE_NAME" in env  # access is covered by the audit-write test above
+
+
+def test_only_three_functions_can_read_the_paystack_keys(synthesized: Synthesized) -> None:
+    readers = set()
+    for stack in (
+        synthesized.shared_json,
+        synthesized.ingestion_json,
+        synthesized.knowledge_json,
+        synthesized.finance_json,
+    ):
+        for policy in resources_of_type(stack, "AWS::IAM::Policy").values():
+            for statement in policy["Properties"]["PolicyDocument"]["Statement"]:
+                if "finance/paystack" in json.dumps(statement.get("Resource", "")):
+                    assert statement["Effect"] == "Allow"
+                    assert as_list(statement["Action"]) == ["secretsmanager:GetSecretValue"]
+                    readers.update(r["Ref"] for r in policy["Properties"]["Roles"])
+    assert len(readers) == 3
+    assert all(
+        any(name in r for name in ("ApiRole", "WebhookRole", "PaymentSweepRole")) for r in readers
+    )
+
+
+def test_webhook_reads_payments_only_by_reference(synthesized: Synthesized) -> None:
+    allows = _allows(synthesized.finance_json, "finance.handlers.paystack_webhook.handler")
+    resource = json.dumps(allows["PaymentsByReference"]["Resource"])
+    assert "/index/PaymentsByProviderReference" in resource
+    assert "/index/*" not in resource
+    env = _function(synthesized.finance_json, "finance.handlers.paystack_webhook.handler")[
+        "Environment"
+    ]["Variables"]
+    assert env["PAYSTACK_SECRET_NAME"] == "finance/paystack"
+
+
+def test_pending_payments_are_swept_hourly(synthesized: Synthesized) -> None:
+    (rule,) = [
+        r["Properties"]
+        for r in resources_of_type(synthesized.finance_json, "AWS::Events::Rule").values()
+        if r["Properties"].get("Name") == "finance-payment-sweep-hourly"
+    ]
+    assert rule["ScheduleExpression"] == "rate(1 hour)"
+
+
+def test_payment_alarms(synthesized: Synthesized) -> None:
+    alarms = {
+        a["Properties"]["AlarmName"]: a["Properties"]
+        for a in resources_of_type(synthesized.finance_json, "AWS::CloudWatch::Alarm").values()
+    }
+    assert alarms["finance-payment-disputed"]["Threshold"] == 0
+    assert alarms["finance-unknown-payment-reference"]["Threshold"] == 0
+    assert (
+        alarms["finance-webhook-signatures-rejected"]["Threshold"] == 3
+    )  # one forged request doesn't page
+    disputed = {
+        d["Value"]
+        for q in alarms["finance-payment-disputed"]["Metrics"]
+        if "MetricStat" in q
+        for d in q["MetricStat"]["Metric"]["Dimensions"]
+    }
+    assert disputed == {
+        "finance-api",
+        "finance-paystack-webhook",
+        "finance-payment-sweep",
+    }  # every place that verifies

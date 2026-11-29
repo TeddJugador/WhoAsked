@@ -2,6 +2,7 @@
 
     python scripts/create_test_user.py bursar@example.com bursar
     python scripts/create_test_user.py approver@example.com bursar finance_approver --school SCH-001
+    python scripts/create_test_user.py parent@example.com parent --guardian GRD-00981
 
 Dev stage only: needs the SchoolSharedStack TestClientId output. Prompts for the password
 without echoing it. Prints only the ID token, so it can be captured:
@@ -36,6 +37,7 @@ def main() -> None:
     parser.add_argument("email")
     parser.add_argument("groups", nargs="+", choices=GROUPS)
     parser.add_argument("--school", default="SCH-001")
+    parser.add_argument("--guardian", help="parents: the records service's guardian ID (immutable)")
     args = parser.parse_args()
     if not re.fullmatch(r"SCH-\d{3}", args.school):
         sys.exit("school must look like SCH-001")
@@ -58,6 +60,11 @@ def main() -> None:
                 {"Name": "email", "Value": args.email},
                 {"Name": "email_verified", "Value": "true"},
                 {"Name": "custom:school_id", "Value": args.school},
+                *(
+                    [{"Name": "custom:guardian_id", "Value": args.guardian}]
+                    if args.guardian
+                    else []
+                ),
             ],
         )
         print(f"Created {args.email} ({args.school})", file=sys.stderr)

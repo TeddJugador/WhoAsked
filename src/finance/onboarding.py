@@ -44,6 +44,8 @@ def default_config(currency: str, providers: tuple[str, ...]) -> dict[str, Any]:
         "payoutLimits": None,
         "payrollProration": "CALENDAR_DAYS",
         "paymentProviders": list(providers),
+        # Online payments may exceed what's owed (becoming credit) only if a school allows it.
+        "allowOnlinePrepayment": False,
     }
 
 

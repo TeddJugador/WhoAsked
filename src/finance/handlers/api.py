@@ -12,6 +12,8 @@ from aws_lambda_powertools import Logger
 from aws_lambda_powertools.utilities.typing import LambdaContext
 
 from finance.api import FinanceApi
+from finance.metrics import PowertoolsMetrics
+from finance.providers.runtime import online_payments
 
 logger = Logger()
 
@@ -26,11 +28,13 @@ def _api() -> FinanceApi:
             FunctionName=worker, InvocationType="Event", Payload=json.dumps(payload).encode()
         )
 
+    dynamodb = boto3.client("dynamodb")
     return FinanceApi(
-        dynamodb=boto3.client("dynamodb"),
+        dynamodb=dynamodb,
         table=os.environ["FINANCE_TABLE_NAME"],
         audit_table=os.environ["FINANCE_AUDIT_TABLE_NAME"],
         start_worker=start_worker,
+        online=lambda: online_payments(dynamodb, PowertoolsMetrics()),
     )
 
 

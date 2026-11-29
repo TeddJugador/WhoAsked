@@ -59,10 +59,11 @@ def _table(client: Any, name: str) -> None:
         {"AttributeName": "SK", "AttributeType": "S"},
     ]
     extra: dict[str, Any] = {}
-    if name == FINANCE_TABLE:  # the overdue job's index, as deployed
+    if name == FINANCE_TABLE:  # the indexes the code queries, as deployed
         attributes += [
             {"AttributeName": "GSI1PK", "AttributeType": "S"},
             {"AttributeName": "GSI1SK", "AttributeType": "S"},
+            {"AttributeName": "GSI2PK", "AttributeType": "S"},
         ]
         extra["GlobalSecondaryIndexes"] = [
             {
@@ -72,7 +73,12 @@ def _table(client: Any, name: str) -> None:
                     {"AttributeName": "GSI1SK", "KeyType": "RANGE"},
                 ],
                 "Projection": {"ProjectionType": "ALL"},
-            }
+            },
+            {
+                "IndexName": "PaymentsByProviderReference",
+                "KeySchema": [{"AttributeName": "GSI2PK", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"},
+            },
         ]
     client.create_table(
         TableName=name,

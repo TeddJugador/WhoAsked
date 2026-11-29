@@ -47,6 +47,50 @@ class FinanceAlarms(Construct):
             alarm.add_ok_action(action)
             self.alarms[name] = alarm
 
+    def add_count_alarm(
+        self,
+        *,
+        topic: sns.ITopic,
+        name: str,
+        metric_name: str,
+        services: tuple[str, ...],
+        threshold: int,
+        description: str,
+    ) -> cloudwatch.Alarm:
+        """Sum of a count metric across the services that emit it (Powertools adds a
+        "service" dimension), over 5 minutes."""
+        metrics = {
+            f"m{i}": cloudwatch.Metric(
+                namespace=METRICS_NAMESPACE,
+                metric_name=metric_name,
+                dimensions_map={"service": service},
+                statistic=cloudwatch.Stats.SUM,
+                period=Duration.minutes(5),
+            )
+            for i, service in enumerate(services)
+        }
+        alarm = cloudwatch.Alarm(
+            self,
+            name,
+            alarm_name=name,
+            alarm_description=description,
+            metric=cloudwatch.MathExpression(
+                expression=" + ".join(f"FILL({m}, 0)" for m in metrics),
+                using_metrics=metrics,
+                label=metric_name,
+                period=Duration.minutes(5),
+            ),
+            threshold=threshold,
+            comparison_operator=cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+            evaluation_periods=1,
+            treat_missing_data=cloudwatch.TreatMissingData.NOT_BREACHING,
+        )
+        action = actions.SnsAction(topic)
+        alarm.add_alarm_action(action)
+        alarm.add_ok_action(action)
+        self.alarms[name] = alarm
+        return alarm
+
     def add_posting_rejected_alarm(self, *, topic: sns.ITopic) -> cloudwatch.Alarm:
         """Any rejected posting (spec 4): money the school thinks moved, but the ledger
         refused. Powertools adds a "service" dimension, so each Reason is a metric of its

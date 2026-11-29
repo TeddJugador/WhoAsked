@@ -75,3 +75,17 @@ def test_no_password_test_client_outside_dev(synth: SynthFn) -> None:
     clients = _clients(synth(stage="prod")["shared"])
     assert "school-test-dev-only" not in clients
     assert all("ALLOW_USER_PASSWORD_AUTH" not in c["ExplicitAuthFlows"] for c in clients.values())
+
+
+def test_guardian_id_attribute_is_locked(synthesized: Synthesized) -> None:
+    """Cognito attributes can be added to a pool in place but never changed or removed:
+    these settings must never move once deployed."""
+    (pool,) = resources_of_type(synthesized.shared_json, "AWS::Cognito::UserPool").values()
+    schema = {a["Name"]: a for a in pool["Properties"]["Schema"]}
+    assert schema["guardian_id"] == {
+        "AttributeDataType": "String",
+        "Mutable": False,  # nobody, not even the parent, can repoint a login at other children
+        "Name": "guardian_id",
+        "StringAttributeConstraints": {"MaxLength": "44", "MinLength": "5"},
+    }
+    assert schema["school_id"]["Mutable"] is False

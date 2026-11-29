@@ -37,6 +37,10 @@ class FinanceConfig:
     # schools *use* a provider is per-school configuration in the Finance table; with
     # no provider here, no payout resources exist and no payout secret is readable.
     payout_provider: str | None = None
+    # Online payments: the Secrets Manager secret with the Paystack keys, and where
+    # Paystack's checkout sends the parent back (optional: the Dashboard's default).
+    paystack_secret_name: str = "finance/paystack"  # noqa: S105 - a secret's name, not a secret
+    paystack_callback_url: str | None = None
 
     @classmethod
     def from_node(cls, node: Node) -> FinanceConfig:
@@ -53,6 +57,9 @@ class FinanceConfig:
             ledger_signing_secret_name=str(get("financeLedgerSigningSecretName")),
             ledger_table_name=str(get("financeLedgerTableName")),
             payout_provider=node.try_get_context("financePayoutProvider") or None,
+            paystack_secret_name=node.try_get_context("financePaystackSecretName")
+            or "finance/paystack",
+            paystack_callback_url=node.try_get_context("financePaystackCallbackUrl") or None,
         )
         config.validate()
         return config
@@ -90,6 +97,17 @@ class FinanceConfig:
             )
         if not _TABLE_NAME.fullmatch(self.ledger_table_name):
             raise FinanceConfigError("financeLedgerTableName must be a DynamoDB table name")
+        if (
+            not _SECRET_NAME.fullmatch(self.paystack_secret_name)
+            or "*" in self.paystack_secret_name
+        ):
+            raise FinanceConfigError(
+                "financePaystackSecretName must be a secret name, no wildcards"
+            )
+        if self.paystack_callback_url is not None and not self.paystack_callback_url.startswith(
+            "https://"
+        ):
+            raise FinanceConfigError("financePaystackCallbackUrl must be an https URL")
         if self.payout_provider is not None and not _PROVIDER.fullmatch(self.payout_provider):
             raise FinanceConfigError(
                 "financePayoutProvider must be a short lowercase name, or null"

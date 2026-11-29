@@ -16,6 +16,11 @@ GROUP_DESCRIPTIONS = {
     "finance_approver": "Approves payroll runs, large adjustments and payout-mode changes",
 }
 SCHOOL_ID_ATTRIBUTE = "school_id"  # read as custom:school_id
+# Parents only: which guardian (records service ID) this login is. Immutable, like the
+# school: set when the account is created and changeable by nobody, so a parent can never
+# point their login at someone else's children. Attributes can be added to a pool in
+# place but never modified or removed, so these settings are locked by a test.
+GUARDIAN_ID_ATTRIBUTE = "guardian_id"  # read as custom:guardian_id
 LOCAL_DEV_CALLBACK = "http://localhost:3000/callback"
 
 
@@ -36,7 +41,10 @@ class UserDirectory(Construct):
             ),
             custom_attributes={
                 # Tenant key. Immutable: moving a user between schools means a new user.
-                SCHOOL_ID_ATTRIBUTE: cognito.StringAttribute(min_len=7, max_len=7, mutable=False)
+                SCHOOL_ID_ATTRIBUTE: cognito.StringAttribute(min_len=7, max_len=7, mutable=False),
+                GUARDIAN_ID_ATTRIBUTE: cognito.StringAttribute(
+                    min_len=5, max_len=44, mutable=False
+                ),
             },
             password_policy=cognito.PasswordPolicy(
                 min_length=12,

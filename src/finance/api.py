@@ -11,7 +11,7 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 from botocore.exceptions import ClientError
@@ -29,6 +29,8 @@ from finance.fees.model import (
     GradeFees,
 )
 from finance.identity import Caller, Unauthenticated, caller_from
+from finance.online_payments import OnlinePayments
+from finance.payers import may_act
 from finance.payments import PaymentError, Payments
 from finance.store import (
     DynamoClient,
@@ -49,6 +51,9 @@ from finance.store import (
 
 BURSAR = ("bursar",)
 READERS = ("bursar", "finance_approver")
+PARENTS = ("parent",)
+READERS_AND_PARENTS = (*READERS, *PARENTS)
+GUARDIAN_ID = re.compile(r"^GRD-[A-Za-z0-9-]{1,40}$")
 RULE_ID = r"^[A-Z0-9][A-Z0-9-]{1,40}$"
 
 
@@ -72,6 +77,7 @@ class FinanceApi:
     table: str
     audit_table: str
     start_worker: Callable[[dict[str, str]], None]  # async billing_worker invocation
+    online: Callable[[], OnlinePayments] | None = None  # online payments (provider wired in)
     now: Callable[[], datetime] = lambda: datetime.now(UTC)
 
     def handle(self, event: dict[str, Any]) -> dict[str, Any]:
@@ -87,7 +93,17 @@ class FinanceApi:
             "GET /fees/billing-runs/{runId}/preview": (READERS, self.preview),
             "POST /fees/billing-runs/{runId}/issue": (BURSAR, self.issue),
             "POST /fees/payments": (BURSAR, self.record_payment),
-            "GET /fees/accounts/{studentId}/statement": (READERS, self.statement),
+            "GET /fees/accounts/{studentId}/statement": (READERS_AND_PARENTS, self.statement),
+            "POST /fees/accounts/{studentId}/payments/online": (PARENTS, self.start_online),
+            "GET /fees/accounts/{studentId}/payments/{paymentId}": (
+                READERS_AND_PARENTS,
+                self.payment_status,
+            ),
+            "PUT /fees/accounts/{studentId}/payers/{guardianId}": (BURSAR, self.grant_payer),
+            "POST /fees/accounts/{studentId}/payers/{guardianId}/revoke": (
+                BURSAR,
+                self.revoke_payer,
+            ),
         }
         try:
             caller = caller_from(event)
@@ -480,6 +496,7 @@ class FinanceApi:
         """Invoices, payments and allocations in date order, with the balance. For a
         withdrawn student this is their final statement (spec 5.5)."""
         student_id = path.get("studentId", "")
+        self._check_parent(caller, student_id)
         items = query_all(self.dynamodb, self.table, account_pk(caller.school_id, student_id))
         meta = next((i for i in items if i["SK"] == "META"), None)
         if meta is None:
@@ -539,3 +556,123 @@ class FinanceApi:
                 "entries": entries,
             },
         )
+
+    # --- parents: online payments; bursars: who may pay ----------------------------------------
+
+    def _check_parent(self, caller: Caller, student_id: str) -> None:
+        """Staff readers see any account in their school. A parent only those of students
+        they may act for, and gets the same 403 whether or not the student exists."""
+        if caller.is_any(*READERS):
+            return
+        if not may_act(
+            self.dynamodb,
+            self.table,
+            caller.school_id,
+            caller.guardian_id,
+            student_id,
+            self.now().date(),
+        ):
+            raise ApiError(403, "FORBIDDEN")
+
+    def _online(self) -> OnlinePayments:
+        if self.online is None:
+            raise ApiError(409, "ONLINE_PAYMENTS_NOT_ENABLED")
+        return self.online()
+
+    def start_online(self, caller: Caller, path: dict[str, str], body: Any) -> dict[str, Any]:  # noqa: ANN401
+        student_id = path.get("studentId", "")
+        self._check_parent(caller, student_id)
+        amount = body.get("amountMinor") if isinstance(body, dict) else None
+        payment_id, url = self._online().start(
+            caller.school_id, student_id, actor=caller.sub, email=caller.email, amount_minor=amount
+        )
+        return response(
+            201, {"paymentId": payment_id, "status": "PENDING_PROVIDER", "authorizationUrl": url}
+        )
+
+    def payment_status(self, caller: Caller, path: dict[str, str], body: Any) -> dict[str, Any]:  # noqa: ANN401
+        """Also how a payment's failure is found: the provider sends no failed-charge webhook."""
+        student_id, payment_id = path.get("studentId", ""), path.get("paymentId", "")
+        self._check_parent(caller, student_id)
+        payment = get(
+            self.dynamodb,
+            self.table,
+            account_pk(caller.school_id, student_id),
+            f"PAYMENT#{payment_id}",
+        )
+        if (
+            payment is not None
+            and payment["paymentStatus"] == "PENDING_PROVIDER"
+            and self.online is not None
+        ):
+            payment = self._online().check(caller.school_id, student_id, payment_id)
+        if payment is None:
+            raise ApiError(404, "NOT_FOUND")
+        fields = (
+            "paymentId",
+            "method",
+            "amountMinor",
+            "currency",
+            "paymentStatus",
+            "failureCode",
+            "receivedOn",
+        )
+        return response(200, {f: payment.get(f) for f in fields})
+
+    def _payer_change(
+        self, caller: Caller, path: dict[str, str], status: str, until: str | None
+    ) -> dict[str, Any]:
+        sid, student_id, guardian_id = (
+            caller.school_id,
+            path.get("studentId", ""),
+            path.get("guardianId", ""),
+        )
+        if not GUARDIAN_ID.fullmatch(guardian_id):
+            raise ApiError(400, "INVALID_GUARDIAN_ID")
+        if get(self.dynamodb, self.table, f"SCHOOL#{sid}#STUDENTS", student_id) is None:
+            raise ApiError(404, "NOT_FOUND")
+        now = self.now()
+        entry = {"payerStatus": status, "until": until, "setBy": caller.sub, "setAt": iso_ms(now)}
+        before = get(self.dynamodb, self.table, account_pk(sid, student_id), f"PAYER#{guardian_id}")
+        self._transact(
+            [
+                {
+                    "Put": {
+                        "TableName": self.table,
+                        "Item": {
+                            **key(account_pk(sid, student_id), f"PAYER#{guardian_id}"),
+                            **to_item(entry),
+                        },
+                    }
+                },
+                audit_put(
+                    self.audit_table,
+                    sid,
+                    actor=caller.sub,
+                    action=f"PAYER_{status}",
+                    target=f"payer:{student_id}:{guardian_id}",
+                    before=before,
+                    after=entry,
+                    now=now,
+                ),
+            ],
+            409,
+            "CONFLICT",
+        )
+        return response(
+            200,
+            {"studentId": student_id, "guardianId": guardian_id, "status": status, "until": until},
+        )
+
+    def grant_payer(self, caller: Caller, path: dict[str, str], body: Any) -> dict[str, Any]:  # noqa: ANN401
+        until = body.get("until") if isinstance(body, dict) else None
+        if until is not None:
+            try:
+                if date.fromisoformat(until) < self.now().date():
+                    raise ApiError(400, "INVALID_UNTIL", "until is in the past")
+            except (TypeError, ValueError):
+                raise ApiError(400, "INVALID_UNTIL", "until is a date like 2027-12-31") from None
+        return self._payer_change(caller, path, "GRANTED", until)
+
+    def revoke_payer(self, caller: Caller, path: dict[str, str], body: Any) -> dict[str, Any]:  # noqa: ANN401
+        return self._payer_change(caller, path, "REVOKED", None)

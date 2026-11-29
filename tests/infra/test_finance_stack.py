@@ -279,7 +279,8 @@ def test_dlq_alarms_notify_ops(synthesized: Synthesized) -> None:
         "finance-postings-pipe-dlq-not-empty",
     } <= set(alarms)
     for name, props in alarms.items():
-        assert props["Threshold"] == 0, name
+        if name.endswith("-dlq-not-empty"):
+            assert props["Threshold"] == 0, name  # any dead letter alarms
         assert props["AlarmActions"] == props["OKActions"], name
         assert "ImportValue" in json.dumps(props["AlarmActions"]), name
 
@@ -325,6 +326,8 @@ def test_outputs(synthesized: Synthesized) -> None:
             "10-character API ID",
         ),
         ({"financeLedgerSigningSecretName": "ledger/*"}, "no wildcards"),
+        ({"financePaystackSecretName": "finance/*"}, "no wildcards"),
+        ({"financePaystackCallbackUrl": "http://school.example/paid"}, "https URL"),
         ({"financeLedgerTableName": "x"}, "table name"),
         ({"financePayoutProvider": "Bad Provider!"}, "lowercase"),
     ],
