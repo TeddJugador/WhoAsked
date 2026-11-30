@@ -113,6 +113,7 @@ src/finance/
   providers/paystack.py     webhook signatures, initialize and verify
   outbox*.py, postings.py   transactional outbox; ledger postings and their worker
   billing_runs.py, payments.py, online_payments.py, credit_notes.py, reconciliation.py
+  school_config.py, ops.py  settings changes with approval; stuck postings, republishing
 fixtures/payroll/           EXAMPLE deduction rules (not real tax rates)
 eval/                       fictional corpus, 34 questions, run_eval.py, results/
 tests/
@@ -123,7 +124,7 @@ tests/
 scripts/                    build_layer.sh (and .ps1 for Windows), upload_sample.sh, dlq.sh,
                             setup_github_oidc.sh, set_provider_key.sh, create_test_user.sh,
                             knowledge_ops.sh; cross-platform Python: create_test_user.py,
-                            onboard_school.py, set_paystack_secret.py
+                            onboard_school.py, set_paystack_secret.py, finance_ops.py
 docs/                       the build specifications, the event catalogue, ledger-contract.md
 ```
 
@@ -920,6 +921,7 @@ child's account as a `SALARY_DEDUCTION` payment.
 | Payroll run | a bursar creates and submits | a finance approver who is **neither its creator nor its submitter** (login IDs compared) |
 | Credit note above the school's threshold (default: every one) | a bursar | a finance approver who isn't its creator |
 | Payroll correction (a mistake found after paying) | a correction run, same approval | |
+| School settings that weaken a control (the credit-note threshold, online prepayment, payout settings) | an admin (`PUT /finance/config`) | a finance approver who didn't request it; other settings apply at once, each change a new version |
 
 By default, payroll is **record-only**: the school pays salaries through its own bank, and
 a bursar records the payment (date and bank reference), which posts each net salary to the
@@ -959,23 +961,30 @@ with `.../recalculate`, `.../submit`, approval by someone else (`.../approve`), 
 `.../record-paid`, `POST /payroll/remittances` for each deduction withheld, and
 `.../close`.
 
+**School settings** (`GET` / `PUT /finance/config`, as an admin): due days, reminder days,
+discount stacking and cap, rounding, proration, minimum net pay. Each change is a new
+version; changes that weaken a control wait for approval
+(`POST /finance/config/{changeId}/approve`). The currency and payment providers can't be
+changed here (the ledger depends on them), nor payout modes until a provider exists.
+
 ### Reconciliation and what to do about each alarm
 
 Every morning, reconciliation compares each school's postings with the ledger's own records
 (read-only): every posting this service marked `POSTED` must be in the ledger, identical;
-every ledger transaction for the school must be one of ours; and every account balance must
-equal its opening balance plus all postings. The day's report is written to the finance
+every ledger transaction for the school must be one of ours; every account balance must
+equal its opening balance plus all postings; and no posting may still be `PENDING` after an
+hour (one that was never applied is on neither side, so it is looked for directly). The day's report is written to the finance
 reports bucket as `reconciliation/<school>/<date>.json`.
 
 | Alarm | What it means | What to do |
 |---|---|---|
-| `finance-reconciliation-mismatch` | the postings and the ledger disagree | Read the report first. `missing_here`: someone moved money in the ledger without this service. `missing_in_ledger`: a posting was recorded but never applied. `different`: an amount or account differs. Don't post anything new until it's explained. |
+| `finance-reconciliation-mismatch` | the postings and the ledger disagree | Read the report first. `missing_here`: someone moved money in the ledger without this service. `missing_in_ledger`: a posting was recorded but never applied. `different`: an amount or account differs. `stuck_pending`: never sent to the ledger; `python scripts/finance_ops.py requeue-postings --school <id>` sends them again (the ledger deduplicates). Don't post anything new until it's explained. |
 | `finance-reconciliation-failed` | the daily check didn't run | Check its logs; it's safe to re-run. |
 | `finance-posting-rejected` | the ledger refused a posting | `INSUFFICIENT_FUNDS`: record the money that should be there first (bank balance, other income), then resubmit. `VALIDATION_FAILED` / `SIGNATURE_REJECTED`: a bug or a wrong signing key. |
-| `finance-postings-dlq-not-empty` | postings failed 5 times | The ledger is down or misconfigured; check the posting worker's logs, then redrive. |
-| `finance-postings-pipe-dlq-not-empty` | new postings couldn't be queued | Check the postings pipe's log group. The postings stay `PENDING` in the table (the `PostingsByStatus` index lists them) and are safe to send twice, but there is no requeue script yet: see [Known limitations](#known-limitations-and-future-work). |
-| `finance-outbox-dlq-not-empty` | events weren't published | Check the publisher's logs. The outbox items are kept for 7 days; republishing them is manual for now. |
-| `finance-inbound-dlq-not-empty` | student or fee-schedule events failed 3 times | Usually an event for a student never enrolled; inspect, fix, redrive. |
+| `finance-postings-dlq-not-empty` | postings failed 5 times | The ledger is down or misconfigured; check the posting worker's logs, then `python scripts/finance_ops.py redrive postings`. |
+| `finance-postings-pipe-dlq-not-empty` | new postings couldn't be queued | Check the postings pipe's log group, then `python scripts/finance_ops.py stuck --school <id>` and `requeue-postings` (safe: the ledger deduplicates). |
+| `finance-outbox-dlq-not-empty` | events weren't published | Check the publisher's logs, then `python scripts/finance_ops.py republish-outbox --since <time>` (outbox items are kept 7 days; consumers deduplicate on `eventId`). |
+| `finance-inbound-dlq-not-empty` | student or fee-schedule events failed 3 times | Usually an event for a student never enrolled; fix the cause, then `python scripts/finance_ops.py redrive inbound`. |
 | `finance-payment-disputed` | Paystack's verified amount or currency didn't match | The payment was **not** credited; compare it with Paystack's dashboard. |
 | `finance-unknown-payment-reference` | Paystack reported a charge we have no payment for | Find it in Paystack's dashboard; another integration may share the account. |
 | `finance-webhook-signatures-rejected` | more than 5 bad signatures in 5 minutes | A wrong or rotated signing secret (`set_paystack_secret.py`), or forged requests. |
@@ -1070,12 +1079,10 @@ role and, if nothing else uses it, the GitHub OIDC provider in IAM.
 - **Non-ASCII document titles**: S3 user metadata is ASCII, so a non-ASCII `title` should
   be RFC 2047-encoded by the uploader and decoded here.
 - **Finance: paying salaries through a provider** (the specification's optional phase).
-  The pieces are in place (the `payoutMode` setting, a deploy-time switch, the
-  `PayoutFailed` event), but it needs staff bank details held securely, an approved
-  mode change, and a provider confirmed to serve the school's country.
-- **Finance: changing a school's settings.** `PUT /finance/config` and its approval aren't
-  built: a school's settings come from onboarding. A school that needs different discount
-  stacking or reminder days needs this first.
+  The pieces are in place (the `payoutMode` setting, which already needs a second
+  person's approval to change; a deploy-time switch; the `PayoutFailed` event), but it
+  needs staff bank details held securely and a provider confirmed to serve the school's
+  country.
 - **Finance: payroll corrections don't recalculate tax.** A correction pays explicit
   one-off lines; a tax adjustment is entered as its own line by the accountant.
 - **Finance: removing a guardian link.** The event catalogue has `GuardianLinked` but no
@@ -1083,11 +1090,5 @@ role and, if nothing else uses it, the GitHub OIDC provider in IAM.
   event from the records service would be the lasting fix.
 - **Finance: one currency.** Version 1 supports ZAR only (a per-school setting, not a
   constant). A Malawian school would need MWK added, and Paystack's availability confirmed.
-- **Finance: operational tools for its queues.** Unlike the ingestion and knowledge
-  services, there are no scripts yet to redrive the finance DLQs, requeue `PENDING`
-  postings or republish outbox items. This matters most for postings: one stuck in
-  `PENDING` was never applied, so it appears on neither side and **reconciliation doesn't
-  report it**; only the pipe DLQ alarm does, at the time. A check for postings `PENDING`
-  longer than an hour would close the gap.
 - **Finance: the records service doesn't exist yet.** Students, guardians and classes come
   from its events; until it's built, the tests simulate them.

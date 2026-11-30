@@ -35,6 +35,7 @@ from finance.payers import may_act
 from finance.payments import PaymentError, Payments
 from finance.payroll.service import Payroll, PayrollRunError
 from finance.payroll.setup import PayrollSetup
+from finance.school_config import ConfigError, SchoolConfig
 from finance.store import (
     DynamoClient,
     account_pk,
@@ -110,6 +111,9 @@ class FinanceApi:
                 BURSAR,
                 self.revoke_payer,
             ),
+            "GET /finance/config": (("admin", *READERS), self.read_config),
+            "PUT /finance/config": (("admin",), self.change_config),
+            "POST /finance/config/{changeId}/approve": (APPROVERS, self.approve_config),
             "POST /fees/credit-notes": (BURSAR, self.create_credit_note),
             "POST /fees/credit-notes/{creditNoteId}/approve": (APPROVERS, self.approve_credit_note),
             "PUT /payroll/profiles/{staffId}": (BURSAR, self.put_profile),
@@ -146,7 +150,7 @@ class FinanceApi:
             return response(400, {"error": "INVALID_FEE_DATA", "detail": str(exc)})
         except (BillingRunError, PaymentError) as exc:
             return response(exc.status, {"error": exc.code})
-        except (PayrollRunError, CreditNoteError) as exc:
+        except (PayrollRunError, CreditNoteError, ConfigError) as exc:
             return response(
                 exc.status, {"error": exc.code} | ({"detail": exc.detail} if exc.detail else {})
             )
@@ -910,3 +914,24 @@ class FinanceApi:
             caller.school_id, path.get("creditNoteId", ""), caller.sub
         )
         return response(200, {"creditNoteId": path.get("creditNoteId"), "status": status})
+
+    # --- school settings ---------------------------------------------------------------------
+
+    def _config(self) -> SchoolConfig:
+        return SchoolConfig(self.dynamodb, self.table, self.audit_table, now=self.now)
+
+    def read_config(self, caller: Caller, path: dict[str, str], body: Body) -> dict[str, Any]:
+        return response(200, self._config().read(caller.school_id))
+
+    def change_config(self, caller: Caller, path: dict[str, str], body: Body) -> dict[str, Any]:
+        change_id, status, version = self._config().propose(caller.school_id, body, caller.sub)
+        return response(
+            200 if status == "APPLIED" else 202,
+            {"changeId": change_id, "status": status, "version": version},
+        )
+
+    def approve_config(self, caller: Caller, path: dict[str, str], body: Body) -> dict[str, Any]:
+        version = self._config().approve(caller.school_id, path.get("changeId", ""), caller.sub)
+        return response(
+            200, {"changeId": path.get("changeId"), "status": "APPLIED", "version": version}
+        )

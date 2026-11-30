@@ -33,6 +33,7 @@ from finance.postings import POSTING_ITEM_TYPE
 from finance.store import DynamoClient, from_item, latest_config, query_all, to_item
 
 LEDGER_INDEX = "GSI1"
+STUCK_AFTER = timedelta(hours=1)
 POSTED_INDEX = "PostingsByStatus"
 
 
@@ -54,16 +55,21 @@ class Report:
     missing_here: list[str] = field(default_factory=list)  # the ledger has it; we don't say POSTED
     different: list[dict[str, Any]] = field(default_factory=list)
     balances: list[dict[str, Any]] = field(default_factory=list)
+    # PENDING for over STUCK_AFTER: never applied, so on neither side. scripts/finance_ops.py
+    # requeue-postings sends them again (the ledger deduplicates).
+    stuck_pending: list[str] = field(default_factory=list)
     checked_postings: int = 0
 
     @property
     def mismatches(self) -> int:
-        return (
-            len(self.missing_in_ledger)
-            + len(self.missing_here)
-            + len(self.different)
-            + len(self.balances)
+        found = (
+            self.missing_in_ledger,
+            self.missing_here,
+            self.different,
+            self.balances,
+            self.stuck_pending,
         )
+        return sum(len(items) for items in found)
 
 
 def compare(
@@ -230,6 +236,18 @@ class Reconciler:
                 report.balances.append(
                     {"account": account, "expectedMinor": expected, "ledgerMinor": actual}
                 )
+
+        # Postings never applied are on neither side: look for them directly.
+        cutoff = (self.now() - STUCK_AFTER).isoformat()[:19]
+        report.stuck_pending = sorted(
+            str(from_item(i)["postingId"])
+            for i in self._query(
+                self.finance_table,
+                POSTED_INDEX,
+                "GSI4PK = :pk AND GSI4SK < :cutoff",
+                {":pk": f"SCHOOL#{sid}#POSTINGS#PENDING", ":cutoff": cutoff},
+            )
+        )
 
         if report.mismatches:
             self.metrics.count("ReconciliationMismatch")  # the report names the school
