@@ -1,11 +1,14 @@
-# School ingestion and knowledge services
+# School ingestion, knowledge and finance services
 
 [![CI](https://github.com/TeddJugador/WhoAsked/actions/workflows/ci.yml/badge.svg)](https://github.com/TeddJugador/WhoAsked/actions/workflows/ci.yml)
 
-Two serverless services for a multi-tenant school management system on AWS, written in
+Three serverless services for a multi-tenant school management system on AWS, written in
 Python with the AWS CDK: an **ingestion service** that validates and stages uploaded
-files, and a **[knowledge service](#knowledge-service)** that answers staff and parents'
-questions from the school's documents, with citations.
+files, a **[knowledge service](#knowledge-service)** that answers staff and parents'
+questions from the school's documents, with citations, and a
+**[finance service](#finance-service)** for school fees and payroll, which records the money
+that actually moves in a separate ledger
+([FinancialLedgerAPI](https://github.com/TeddJugador/FinancialLedgerAPI)).
 
 The ingestion service is a bulk-file pipeline. School staff upload class rosters, marks and fee
 schedules (CSV, JSON or JSONL) and policy documents (PDF, Word, Markdown, text). The
@@ -67,11 +70,13 @@ which pages ops.
 ## Repository layout
 
 ```
-app.py                      CDK entry point (Shared, Ingestion and Knowledge stacks, cdk-nag)
+app.py                      CDK entry point (Shared, Ingestion, Knowledge, Finance stacks, cdk-nag)
 infra/
   shared_stack.py           event bus + 30-day archive, ops-alerts topic (KMS), Cognito
   knowledge_stack.py        the knowledge service (constructs/knowledge/)
   knowledge_config.py       model and index settings from cdk.json, validated
+  finance_stack.py          the finance service (constructs/finance/)
+  finance_config.py         ledger and Paystack settings from cdk.json, validated
   ingestion_stack.py        everything below, wired together
   constructs/
     ingestion_bucket.py     bucket, lifecycle rules, native S3 -> SQS notifications
@@ -98,15 +103,28 @@ src/knowledge/
   indexer.py, registry.py   indexing steps and the version registry
   query.py, prompting.py    retrieval, prompts, citations; identity.py (from the JWT)
   vector_store.py           S3 Vectors and in-memory stores, the audience filter
+src/finance/
+  handlers/                 api, posting worker, event consumer, billing worker, Paystack
+                            webhook, payment sweep, overdue and reconciliation jobs
+  fees/                     pure calculations: schedules, families, discounts, billing
+                            preview, rounding, payment allocation
+  payroll/                  calculate.py (pure), runs and approval, profiles and rules
+  ledger/                   LedgerPort: HttpLedger, InMemoryLedger, money, accounts
+  providers/paystack.py     webhook signatures, initialize and verify
+  outbox*.py, postings.py   transactional outbox; ledger postings and their worker
+  billing_runs.py, payments.py, online_payments.py, credit_notes.py, reconciliation.py
+fixtures/payroll/           EXAMPLE deduction rules (not real tax rates)
 eval/                       fictional corpus, 34 questions, run_eval.py, results/
 tests/
   unit/                     moto-backed tests of the code (incl. the handlers)
   infra/                    CDK assertion tests of the synthesized templates
   integration/              opt-in tests against a deployed account
   fixtures/                 sample valid, invalid and malformed files
-scripts/                    build_layer.sh, upload_sample.sh, dlq.sh, setup_github_oidc.sh,
-                            set_provider_key.sh, create_test_user.sh, knowledge_ops.sh
-docs/                       the build specifications and the event catalogue
+scripts/                    build_layer.sh (and .ps1 for Windows), upload_sample.sh, dlq.sh,
+                            setup_github_oidc.sh, set_provider_key.sh, create_test_user.sh,
+                            knowledge_ops.sh; cross-platform Python: create_test_user.py,
+                            onboard_school.py, set_paystack_secret.py
+docs/                       the build specifications, the event catalogue, ledger-contract.md
 ```
 
 ## Quick start (local)
@@ -285,7 +303,7 @@ aws sqs send-message --queue-url "$DLQ" --message-body "{\"Records\":[{\"eventTi
 
 | Suite | Command | What it covers |
 |---|---|---|
-| Unit | `pytest tests/unit` | parsing, schemas, the pipeline and both handlers end to end against moto (S3, DynamoDB, EventBridge, SQS); for the knowledge service, extraction, chunking, the provider adapters against recorded HTTP, the indexer, the query service and API handler, and the evaluation corpus and scoring |
+| Unit | `pytest tests/unit` | parsing, schemas, the pipeline and both handlers end to end against moto (S3, DynamoDB, EventBridge, SQS); for the knowledge service, extraction, chunking, the provider adapters against recorded HTTP, the indexer, the query service and API handler, and the evaluation corpus and scoring; for the finance service, every money flow end to end (billing, payments, Paystack, payroll, credit notes, reconciliation against a ledger with FinancialLedgerAPI's real item shapes), plus Hypothesis property tests of every calculation |
 | Infrastructure | `pytest tests/infra` | the synthesized CloudFormation: queue settings, notifications, lifecycle, IAM, alarms, cdk-nag acknowledgements |
 | Slow | part of plain `pytest` | multipart uploads over 5 MiB, and a file just under 20 MB processed with peak memory measured by `tracemalloc` |
 | Integration | `pytest -m integration` | uploads to the deployed stacks, waits for `summary.json` and captures the real event through a temporary rule; also proves the arm64 layer imports on Lambda. For the knowledge service: indexing into real S3 Vectors, live provider calls, and the API end to end with temporary Cognito users, including the staff-only leak check |
@@ -294,7 +312,10 @@ Tests that guard important properties were checked by mutation: breaking the pro
 purpose (logging a row value, publishing before the summary exists, keying idempotency on
 the ETag, dropping a queue-policy condition, removing the audience filter, keeping
 invented citations, letting an older upload replace a newer one) makes at least one test
-fail.
+fail. For the finance service, more than a hundred such mutations were run phase by phase
+(allowing self-approval, skipping the webhook's server-side verification, letting two fee
+deductions share a child's balance twice, reconciling only same-day records...); each
+one fails a test, and those that didn't at first got the missing test.
 
 The infrastructure tests pin the model settings to a fixed baseline, so they don't change
 with the providers chosen in `cdk.json`; one more test synthesizes the real `cdk.json`.
@@ -558,6 +579,7 @@ before real parents type questions.
 | `embeddingDimension` | `768` | Gemini 128–3072; Voyage 256, 512, 1024 or 2048 |
 | `generationProvider` / `generationModel` | `GEMINI` / `gemini-3.5-flash-lite` | `CLAUDE` / `claude-haiku-5-5` |
 | `generationThinking` | `minimal` | Gemini: `low`, `medium`, `high`; Claude: `disabled` |
+| `similarityThreshold` | `0.35` | 0-1; calibrate it from an evaluation run (below) |
 
 The vector index name is derived from the embedding settings (for example
 `docs-gemini-768-v1`), because an index only makes sense for the model that produced
@@ -661,6 +683,25 @@ Costs are at list prices (see `eval/pricing.yaml`); on Google's free tier the ac
 cost is zero. Between runs only the generation model changes, so retrieval metrics should
 match and the differences show in key facts, refusals, latency and cost.
 
+**What the first runs found.** Retrieval and safety were strong (no leaks, the injection
+never worked), but **no unanswerable question was refused**: the model answered anyway,
+sometimes citing sources that didn't support it. The recorded similarity scores showed
+why: questions about PDFs scored as low as unanswerable ones, because PDFs had no heading
+detection, so each became one large, blurry chunk, and no threshold could separate the
+two. Three fixes followed:
+
+- **PDF heading detection** (`extraction/pdf.py`): short, capitalised lines between
+  sentences become section breaks, so PDFs are chunked like Word and Markdown.
+- **A prompt rule:** never guess, and never cite a source for a guess, because a citation
+  means the source supports the answer.
+- **A configurable, calibrated threshold:** each run records every question's top
+  similarity, and `python eval/calibrate.py eval/results/<run>.json` suggests the cut
+  (the middle of the gap between the lowest answerable and highest unanswerable score, or
+  the best available cut when they overlap). Set it as `similarityThreshold` in `cdk.json`.
+
+Chunking changed, so re-index after deploying these fixes (see the runbook below), then
+run the evaluation again to measure them.
+
 ### Design decisions
 
 **Context prefixes on chunks.** Each chunk is embedded as `<title> > <heading path>`
@@ -732,8 +773,11 @@ be compared, so a model change means a new index and re-indexing everything.
    their upload is.
 5. Run `scripts/knowledge_ops.sh reindex --dry-run` again: `queued` should be 0.
 
-Changing only the *generation* model (`generationProvider` / `generationModel`) needs
-none of this: deploy and it takes effect.
+The same applies to **any change in how documents are chunked** (such as PDF heading
+detection): increase `vectorIndexVersion` and re-index, or old and new chunks would mix.
+
+Changing only the *generation* model (`generationProvider` / `generationModel`) or the
+`similarityThreshold` needs none of this: deploy and it takes effect.
 
 **A document failed indexing** (`knowledge-indexing-dlq-not-empty`):
 `scripts/knowledge_ops.sh dlq inspect` names the document and version of each message.
@@ -769,10 +813,212 @@ us-east-1:
 So roughly $1–2 a month on top of the ingestion service's idle ~$1, dominated by
 generation and the secrets. On Google's free tier, the Gemini lines cost nothing.
 
+## Finance service
+
+School fees (schedules, families and sibling discounts, billing runs, payments online and
+in person, credit notes, overdue reminders) and staff payroll (profiles, deductions,
+monthly runs approved by a second person, payslips, remittances). It was built from
+[`docs/FINANCE_SERVICE_BUILD_PROMPT.md`](docs/FINANCE_SERVICE_BUILD_PROMPT.md), in reviewed
+phases; the ledger's real behaviour is pinned down in
+[`docs/ledger-contract.md`](docs/ledger-contract.md).
+
+### Architecture
+
+```mermaid
+flowchart LR
+    P["Parents, bursars,<br/>approvers, staff"] -->|"Cognito ID token"| API["HTTP API<br/>finance api"]
+    PS["Paystack"] -->|"signed webhook"| WH["paystack_webhook"]
+    WH -->|"verify server-side"| PS
+    API -->|"checkout"| PS
+    API --> T[("DynamoDB<br/>Finance (KMS)")]
+    WH --> T
+    API --> AU[("FinanceAudit<br/>append-only")]
+    BW["billing worker"] --> T
+    T -->|"stream: OUTBOX# inserts"| OP["Pipe"] --> PUB["outbox publisher"] --> BUS{{"SchoolEventBus"}}
+    T -->|"stream: POSTING inserts"| PP["Pipe"] --> Q[["ledger-postings"]] --> PW["posting worker"]
+    PW -->|"signed HTTPS<br/>(the only caller)"| L[("FinancialLedgerAPI<br/>cash book")]
+    BUS -->|"records, fee-schedule<br/>imports"| IN[["inbound queue"]] --> EC["event consumer"] --> T
+    REC["reconciliation (daily)"] -.->|"read-only"| L
+    REC --> T
+    REC --> R[("reports bucket")]
+    PO["payout provider<br/>(optional, not built)"] -.-> API
+```
+
+Every state change that publishes an event writes its outbox item in the **same
+transaction**, and every money movement writes its ledger posting the same way; two
+EventBridge Pipes forward them from the table's stream. So no event goes out for a change
+that didn't commit, and no committed payment can be left unposted.
+
+### The ledger is a cash book; this service keeps the sub-ledgers
+
+FinancialLedgerAPI records transfers between accounts and refuses to let a balance go
+negative. That makes it a good **cash book**: it knows how much money is in the bank, the
+cash box and at the payment provider. It doesn't know about invoices, discounts, payslips
+or who owes what, and it shouldn't: those are this service's sub-ledgers (fee accounts,
+invoices, allocations, payslips), which change far more often and need business rules.
+
+Each school gets three kinds of ledger account (`<school>:BANK:OPERATING`, `:CASH` and
+one `:PROVIDER:<name>` per payment provider) plus **`<school>:EXTERNAL`**, a contra account for the outside world.
+The ledger has no notion of money arriving from nowhere, so `EXTERNAL` starts with a very
+large balance (10^13): a parent's payment is a transfer *from* `EXTERNAL` *to* the cash or
+provider account, and a salary is a transfer from the bank *to* `EXTERNAL`. Only its
+movements mean anything, never its balance. Posting IDs are deterministic
+(`<school>:payment:<id>`, `<school>:payslip:<run>:<staff>:net`...), and the ledger
+deduplicates on them, so no retry can post twice. Amounts go to the ledger as exact
+decimal *strings*, never JSON numbers, which it would round through a float.
+
+### Discounts, worked
+
+Grade 4 tuition is R12,000 and Grade 2 tuition R10,000, each with a R1,000 levy. Siblings
+get 10% off tuition from the second child; staff children get 50%. Ann (Grade 4) and Ben
+(Grade 2) share a primary guardian who works at the school. Ann pays the higher tuition, so
+she is position 1 (full price for sibling purposes) and Ben position 2:
+
+| | Discounts that apply | `BEST_SINGLE` | `ADDITIVE`, capped at 55% |
+|---|---|---|---|
+| Ann | staff R6,000 | staff R6,000 → owes **R7,000** | staff R6,000 → owes **R7,000** |
+| Ben | staff R5,000, sibling R1,000 | the larger: staff R5,000 → owes **R6,000** | R5,000 + R1,000 > cap of R5,500: the sibling discount is trimmed to R500 → owes **R5,500** |
+
+`BEST_SINGLE` keeps the largest discount per line (ties: staff child, then sibling, then
+manual); `ADDITIVE` applies them in that order up to the school's cap, trimming the one
+that crosses it (and flags the invoice for the bursar). Discounts round half-up to the
+school's increment and never exceed their line. Families default to children who share a
+primary contact; a bursar can group them differently (for example separated parents who
+each list a different primary contact). These are the tests in
+`tests/unit/finance/test_fees_scenarios.py`; property tests check the rules across
+thousands of generated schools.
+
+### Payroll, worked
+
+> **The deduction rules in `fixtures/payroll/` are EXAMPLES, not real tax rates.** The
+> school's accountant must configure and verify the real rules for its country before any
+> real payroll run. No rate is written in the code.
+
+A teacher on R30,000 a month with a R1,000 transport allowance, under the example rules:
+
+| Line | Calculation | Amount |
+|---|---|---|
+| Gross | R30,000 + R1,000 | R31,000.00 |
+| Pension (pre-tax) | 7.5% of gross | −R2,325.00 |
+| Taxable | gross − pre-tax deductions | R28,675.00 |
+| Income tax (bands) | 0% to R10,000; 18% of the next R15,000 (R2,700); 26% of the R3,675 above R25,000 (R955.50) | −R3,655.50 |
+| Medical aid | fixed | −R500.00 |
+| **Net pay** | | **R24,519.50** |
+| Employer pension | 10% of gross: a cost to the school, never deducted | (R3,100.00) |
+
+Joiners and leavers are prorated by calendar or working days; one-off lines (bonus,
+overtime, unpaid leave) need a reason; a net below the minimum is an exception that blocks
+submission. Each payslip line records what it was computed from (basis, rate or bands,
+cap, rule version), so it can be checked by hand. Staff can pay their children's fees by
+salary deduction; it is capped at what the child owes and at the pay left, and lands on the
+child's account as a `SALARY_DEDUCTION` payment.
+
+### Maker-checker, and why payouts are record-only
+
+| Action | Who prepares | Who approves |
+|---|---|---|
+| Payroll run | a bursar creates and submits | a finance approver who is **neither its creator nor its submitter** (login IDs compared) |
+| Credit note above the school's threshold (default: every one) | a bursar | a finance approver who isn't its creator |
+| Payroll correction (a mistake found after paying) | a correction run, same approval | |
+
+By default, payroll is **record-only**: the school pays salaries through its own bank, and
+a bursar records the payment (date and bank reference), which posts each net salary to the
+ledger and publishes the payslips. Paying through a provider would mean holding staff bank
+details and letting software move salary money; that needs its own security review, an
+approved mode change, and a provider that actually serves the school's country. The
+design leaves room for it (see [Known limitations](#known-limitations-and-future-work)).
+
+### Running it
+
+**Setup.** Add the ledger's coordinates to `cdk.json` (`financeLedgerApiUrl`,
+`financeLedgerSigningSecretName`, `financeLedgerTableName`; the configuration check
+rejects placeholders), build the layers (`scripts/build_layer.sh`, or
+`.\scripts\build_layer.ps1` on Windows) and deploy. For online payments, store the Paystack
+keys with `python scripts/set_paystack_secret.py` and point Paystack's webhook at
+`<FinanceApiUrl>webhooks/paystack`.
+
+**Onboard a school** (creates its ledger accounts and its default finance settings; safe to
+re-run, and audited):
+
+```bash
+python scripts/onboard_school.py --school SCH-001 --provider PAYSTACK --dry-run
+python scripts/onboard_school.py --school SCH-001 --provider PAYSTACK
+```
+
+**A term's billing** (as a bursar; `python scripts/create_test_user.py` makes dev users
+and prints a token): draft a fee schedule (`POST /fees/schedules/{term}/drafts`, or upload
+a `fee_schedule` file through ingestion), publish it (`.../publish`), set discount rules
+(`PUT /fees/discount-rules/{id}`), then `POST /fees/billing-runs`, review
+`GET /fees/billing-runs/{id}/preview` (totals, discounts by type, exceptions) and issue
+(`.../issue`). One run per term; issuing is resumable.
+
+**A month's payroll:** pay grades, deduction rules and profiles
+(`PUT /payroll/pay-grades/{code}`, `/payroll/deduction-rules/{id}`,
+`/payroll/profiles/{staffId}`), then `POST /payroll/runs` with the period, add one-offs
+with `.../recalculate`, `.../submit`, approval by someone else (`.../approve`), then
+`.../record-paid`, `POST /payroll/remittances` for each deduction withheld, and
+`.../close`.
+
+### Reconciliation and what to do about each alarm
+
+Every morning, reconciliation compares each school's postings with the ledger's own records
+(read-only): every posting this service marked `POSTED` must be in the ledger, identical;
+every ledger transaction for the school must be one of ours; and every account balance must
+equal its opening balance plus all postings. The day's report is written to the finance
+reports bucket as `reconciliation/<school>/<date>.json`.
+
+| Alarm | What it means | What to do |
+|---|---|---|
+| `finance-reconciliation-mismatch` | the postings and the ledger disagree | Read the report first. `missing_here`: someone moved money in the ledger without this service. `missing_in_ledger`: a posting was recorded but never applied. `different`: an amount or account differs. Don't post anything new until it's explained. |
+| `finance-reconciliation-failed` | the daily check didn't run | Check its logs; it's safe to re-run. |
+| `finance-posting-rejected` | the ledger refused a posting | `INSUFFICIENT_FUNDS`: record the money that should be there first (bank balance, other income), then resubmit. `VALIDATION_FAILED` / `SIGNATURE_REJECTED`: a bug or a wrong signing key. |
+| `finance-postings-dlq-not-empty` | postings failed 5 times | The ledger is down or misconfigured; check the posting worker's logs, then redrive. |
+| `finance-postings-pipe-dlq-not-empty` | new postings couldn't be queued | Check the postings pipe's log group. The postings stay `PENDING` in the table (the `PostingsByStatus` index lists them) and are safe to send twice, but there is no requeue script yet: see [Known limitations](#known-limitations-and-future-work). |
+| `finance-outbox-dlq-not-empty` | events weren't published | Check the publisher's logs. The outbox items are kept for 7 days; republishing them is manual for now. |
+| `finance-inbound-dlq-not-empty` | student or fee-schedule events failed 3 times | Usually an event for a student never enrolled; inspect, fix, redrive. |
+| `finance-payment-disputed` | Paystack's verified amount or currency didn't match | The payment was **not** credited; compare it with Paystack's dashboard. |
+| `finance-unknown-payment-reference` | Paystack reported a charge we have no payment for | Find it in Paystack's dashboard; another integration may share the account. |
+| `finance-webhook-signatures-rejected` | more than 5 bad signatures in 5 minutes | A wrong or rotated signing secret (`set_paystack_secret.py`), or forged requests. |
+| `finance-overdue-job-failed` | reminders weren't sent | Check its logs; it's safe to re-run. |
+
+### Privacy decisions
+
+- **Events carry the catalogue's fields and nothing else**, enforced in code: an event with
+  an extra field can't be built. So `InvoiceIssued` has the discount *total* but never which
+  discounts (a staff-child discount would reveal employment, a sibling discount family
+  composition), credit notes and one-offs never carry their reasons, and payroll events
+  carry no amounts at all.
+- **Logs carry IDs, statuses, codes and counts, never amounts**: a payroll posting *is* a
+  salary. Reconciliation reports can contain amounts, so they live in a KMS-encrypted
+  bucket.
+- **Parents see only children they may act for:** the guardians linked to the student,
+  adjusted by the bursar (a relative can be granted access until a date; anyone can be
+  revoked). A parent's login carries an immutable `custom:guardian_id`; asking about any
+  other child gets the same "forbidden" as asking about one that doesn't exist.
+- **Staff see only their own payslips**, and only once paid.
+- **Audit records are append-only:** every role in the stack has an explicit deny on
+  changing them.
+
+### What real AWS found
+
+- **The outbox pipe couldn't publish directly to the event bus.** With the bus as the
+  pipe's target and the detail-type taken from each record, every publish failed, with no
+  error detail. The pipe now targets a small publisher Lambda that calls `PutEvents`
+  itself and logs any error code, and the pipes now log their own errors.
+- **The ledger parses JSON numbers through a float**, so large amounts can lose cents. This
+  service always sends amounts as exact strings (see `docs/ledger-contract.md`).
+- **Paystack's documentation had moved on from the specification:** the
+  `x-paystack-signature` header is deprecated in favour of a timestamped
+  `Paystack-Signature` (both are verified), and Paystack sends no webhook for a failed
+  charge, so failures are found by verifying (the payment status route and an hourly sweep).
+
 ## Cost and teardown
 
 Idle, the ingestion service costs about US$1 a month, for the KMS key that encrypts the
 alert topic, and the knowledge service adds $0.40 per provider key in Secrets Manager.
+The finance service adds about $1 for its own KMS key, about $1.60 for its alarms (16 alarm
+metrics at $0.10 each, beyond CloudWatch's 10 free), and $0.40 for the Paystack secret if
+you use online payments; its tables, pipes, queues and functions are pay-per-use.
 Everything else is pay-per-use and costs cents at school volumes: see
 [Knowledge costs](#knowledge-costs) for a worked month.
 
@@ -794,7 +1040,11 @@ done
 ```
 
 The vector index and its bucket, the registry tables and the user pool are deleted with
-the stacks. If you set up CI deployment, also delete the `school-ingestion-github-deploy`
+the stacks. **The finance tables (`Finance`, `FinanceAudit`), the finance reports bucket
+and the KMS key that encrypts them are retained on purpose: they are financial records.**
+Delete them by hand only when you are sure (schedule the key's deletion last, since the
+tables can't be read without it), and delete the `finance/paystack` secret if you created
+it. The ledger is a separate stack; nothing here changes or deletes it. If you set up CI deployment, also delete the `school-ingestion-github-deploy`
 role and, if nothing else uses it, the GitHub OIDC provider in IAM.
 
 ## Known limitations and future work
@@ -819,3 +1069,25 @@ role and, if nothing else uses it, the GitHub OIDC provider in IAM.
   reported as `UNREADABLE`.
 - **Non-ASCII document titles**: S3 user metadata is ASCII, so a non-ASCII `title` should
   be RFC 2047-encoded by the uploader and decoded here.
+- **Finance: paying salaries through a provider** (the specification's optional phase).
+  The pieces are in place (the `payoutMode` setting, a deploy-time switch, the
+  `PayoutFailed` event), but it needs staff bank details held securely, an approved
+  mode change, and a provider confirmed to serve the school's country.
+- **Finance: changing a school's settings.** `PUT /finance/config` and its approval aren't
+  built: a school's settings come from onboarding. A school that needs different discount
+  stacking or reminder days needs this first.
+- **Finance: payroll corrections don't recalculate tax.** A correction pays explicit
+  one-off lines; a tax adjustment is entered as its own line by the accountant.
+- **Finance: removing a guardian link.** The event catalogue has `GuardianLinked` but no
+  event for removing one, so the bursar revokes access in finance. A `GuardianUnlinked`
+  event from the records service would be the lasting fix.
+- **Finance: one currency.** Version 1 supports ZAR only (a per-school setting, not a
+  constant). A Malawian school would need MWK added, and Paystack's availability confirmed.
+- **Finance: operational tools for its queues.** Unlike the ingestion and knowledge
+  services, there are no scripts yet to redrive the finance DLQs, requeue `PENDING`
+  postings or republish outbox items. This matters most for postings: one stuck in
+  `PENDING` was never applied, so it appears on neither side and **reconciliation doesn't
+  report it**; only the pipe DLQ alarm does, at the time. A check for postings `PENDING`
+  longer than an hour would close the gap.
+- **Finance: the records service doesn't exist yet.** Students, guardians and classes come
+  from its events; until it's built, the tests simulate them.
