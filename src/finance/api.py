@@ -17,6 +17,7 @@ from typing import Any
 from botocore.exceptions import ClientError
 
 from finance.billing_runs import BillingRunError, BillingRuns
+from finance.credit_notes import CreditNoteError, CreditNotes
 from finance.events import iso_ms
 from finance.fees.families import OVERRIDE_FAMILY
 from finance.fees.model import (
@@ -109,6 +110,8 @@ class FinanceApi:
                 BURSAR,
                 self.revoke_payer,
             ),
+            "POST /fees/credit-notes": (BURSAR, self.create_credit_note),
+            "POST /fees/credit-notes/{creditNoteId}/approve": (APPROVERS, self.approve_credit_note),
             "PUT /payroll/profiles/{staffId}": (BURSAR, self.put_profile),
             "PUT /payroll/deduction-rules/{ruleId}": (BURSAR, self.put_deduction_rule),
             "PUT /payroll/pay-grades/{code}": (BURSAR, self.put_pay_grade),
@@ -143,7 +146,7 @@ class FinanceApi:
             return response(400, {"error": "INVALID_FEE_DATA", "detail": str(exc)})
         except (BillingRunError, PaymentError) as exc:
             return response(exc.status, {"error": exc.code})
-        except PayrollRunError as exc:
+        except (PayrollRunError, CreditNoteError) as exc:
             return response(
                 exc.status, {"error": exc.code} | ({"detail": exc.detail} if exc.detail else {})
             )
@@ -729,8 +732,14 @@ class FinanceApi:
     def create_payroll_run(
         self, caller: Caller, path: dict[str, str], body: Body
     ) -> dict[str, Any]:
-        period = body.get("period", "") if isinstance(body, dict) else ""
-        run_id = self._payroll().create(caller.school_id, str(period), caller.sub)
+        body = body if isinstance(body, dict) else {}
+        run_id = self._payroll().create(
+            caller.school_id,
+            str(body.get("period", "")),
+            caller.sub,
+            correction_of=body.get("correctionOf"),
+            staff_ids=body.get("staffIds"),
+        )
         self.start_worker(
             {"action": "payroll-compute", "schoolId": caller.school_id, "runId": run_id}
         )
@@ -882,3 +891,22 @@ class FinanceApi:
                 "active": bool(data.get("active", True)),
             },
         )
+
+    # --- credit notes --------------------------------------------------------------------------
+
+    def _credit_notes(self) -> CreditNotes:
+        return CreditNotes(self.dynamodb, self.table, self.audit_table, now=self.now)
+
+    def create_credit_note(
+        self, caller: Caller, path: dict[str, str], body: Body
+    ) -> dict[str, Any]:
+        note_id, status = self._credit_notes().create(caller.school_id, body, caller.sub)
+        return response(201, {"creditNoteId": note_id, "status": status})
+
+    def approve_credit_note(
+        self, caller: Caller, path: dict[str, str], body: Body
+    ) -> dict[str, Any]:
+        status = self._credit_notes().approve(
+            caller.school_id, path.get("creditNoteId", ""), caller.sub
+        )
+        return response(200, {"creditNoteId": path.get("creditNoteId"), "status": status})

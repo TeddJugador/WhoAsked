@@ -285,11 +285,24 @@ def test_dlq_alarms_notify_ops(synthesized: Synthesized) -> None:
         assert "ImportValue" in json.dumps(props["AlarmActions"]), name
 
 
-def test_no_finance_role_can_touch_the_ledger_table_yet(synthesized: Synthesized) -> None:
-    """Read access to the ledger's table arrives with reconciliation (phase g), only there."""
-    for policy in resources_of_type(synthesized.finance_json, "AWS::IAM::Policy").values():
+def test_only_reconciliation_reads_the_ledger_table_and_only_reads(
+    synthesized: Synthesized,
+) -> None:
+    """Spec 4: reconciliation_job gets GetItem/Query on the ledger table and GSI1, read-only."""
+    readers = []
+    for policy_id, policy in resources_of_type(
+        synthesized.finance_json, "AWS::IAM::Policy"
+    ).items():
         for statement in policy["Properties"]["PolicyDocument"]["Statement"]:
-            assert "table/FinancialLedger" not in json.dumps(statement.get("Resource", ""))
+            if "table/FinancialLedger" in json.dumps(statement.get("Resource", "")):
+                readers.append(policy_id)
+                assert statement["Effect"] == "Allow"
+                assert set(as_list(statement["Action"])) == {"dynamodb:GetItem", "dynamodb:Query"}
+                resource = json.dumps(statement["Resource"])
+                assert "/index/GSI1" in resource
+                assert "/index/*" not in resource
+    assert len(readers) == 1
+    assert "Reconciliation" in readers[0]
 
 
 def test_payout_resources_absent_by_default(synthesized: Synthesized) -> None:

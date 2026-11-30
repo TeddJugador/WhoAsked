@@ -66,6 +66,8 @@ def _table(client: Any, name: str) -> None:
             {"AttributeName": "GSI2PK", "AttributeType": "S"},
             {"AttributeName": "GSI3PK", "AttributeType": "S"},
             {"AttributeName": "GSI3SK", "AttributeType": "S"},
+            {"AttributeName": "GSI4PK", "AttributeType": "S"},
+            {"AttributeName": "GSI4SK", "AttributeType": "S"},
         ]
         extra["GlobalSecondaryIndexes"] = [
             {
@@ -82,6 +84,14 @@ def _table(client: Any, name: str) -> None:
                 "Projection": {"ProjectionType": "ALL"},
             },
             {
+                "IndexName": "PostingsByStatus",
+                "KeySchema": [
+                    {"AttributeName": "GSI4PK", "KeyType": "HASH"},
+                    {"AttributeName": "GSI4SK", "KeyType": "RANGE"},
+                ],
+                "Projection": {"ProjectionType": "ALL"},
+            },
+            {
                 "IndexName": "PayslipsByStaff",
                 "KeySchema": [
                     {"AttributeName": "GSI3PK", "KeyType": "HASH"},
@@ -89,6 +99,21 @@ def _table(client: Any, name: str) -> None:
                 ],
                 "Projection": {"ProjectionType": "ALL"},
             },
+        ]
+    if name == LEDGER_TABLE:  # FinancialLedgerAPI's own index, as it deploys it
+        attributes += [
+            {"AttributeName": "GSI1PK", "AttributeType": "S"},
+            {"AttributeName": "GSI1SK", "AttributeType": "S"},
+        ]
+        extra["GlobalSecondaryIndexes"] = [
+            {
+                "IndexName": "GSI1",
+                "KeySchema": [
+                    {"AttributeName": "GSI1PK", "KeyType": "HASH"},
+                    {"AttributeName": "GSI1SK", "KeyType": "RANGE"},
+                ],
+                "Projection": {"ProjectionType": "ALL"},
+            }
         ]
     client.create_table(
         TableName=name,

@@ -156,28 +156,92 @@ class Payroll:
 
     # --- create, compute, recalculate, cancel ---------------------------------------------
 
-    def create(self, sid: str, period: str, actor: str) -> str:
+    def create(
+        self,
+        sid: str,
+        period: str,
+        actor: str,
+        *,
+        correction_of: str | None = None,
+        staff_ids: object = None,
+    ) -> str:
+        """A regular run (one per month), or a correction run for a paid month: only the
+        named staff, only explicit one-off lines (no base pay or recurring deductions, so
+        nothing is paid twice; a tax adjustment is entered as its own one-off line)."""
         if not PERIOD.fullmatch(period or ""):
             raise PayrollRunError("INVALID_PERIOD", 400)
+        now, run_id = self.now(), new_id("PRUN")
+        meta: dict[str, Any] = {
+            "runId": run_id,
+            "period": period,
+            "runStatus": "COMPUTING",
+            "oneOffs": "[]",
+            "createdBy": actor,
+            "createdAt": iso_ms(now),
+        }
+        if correction_of is not None:
+            original = self._run(sid, str(correction_of))
+            if original["runStatus"] not in ("PAID", "CLOSED") or original["period"] != period:
+                raise PayrollRunError(
+                    "NOT_CORRECTABLE", detail="corrections follow a paid run for the same month"
+                )
+            paid_staff = {
+                i["staffId"]
+                for i in query_all(
+                    self.dynamodb, self.table, run_pk(sid, str(correction_of)), "PAYSLIP#"
+                )
+                if i.get("paidAt")
+            }
+            if not isinstance(staff_ids, list) or not staff_ids or not set(staff_ids) <= paid_staff:
+                raise PayrollRunError(
+                    "INVALID_STAFF", 400, "staffIds: staff paid in the run being corrected"
+                )
+            meta |= {
+                "runType": "CORRECTION",
+                "correctionOf": str(correction_of),
+                "staffIds": sorted(set(staff_ids)),
+            }
+            self._transact(
+                [
+                    {
+                        "Put": {
+                            "TableName": self.table,
+                            "Item": {**key(run_pk(sid, run_id), "META"), **to_item(meta)},
+                        }
+                    },
+                    audit_put(
+                        self.audit_table,
+                        sid,
+                        actor=actor,
+                        action="PAYROLL_CORRECTION_CREATED",
+                        target=f"payroll-run:{run_id}",
+                        before=None,
+                        after={"period": period, "correctionOf": correction_of},
+                        now=now,
+                    ),
+                ],
+                "CONFLICT",
+            )
+            return run_id
         lock_key = key(f"SCHOOL#{sid}#PAYROLL_PERIOD#{period}", "RUN")
         lock = get(self.dynamodb, self.table, lock_key["PK"]["S"], "RUN")
         if lock and self._run(sid, lock["runId"])["runStatus"] != "CANCELLED":
             raise PayrollRunError("RUN_EXISTS_FOR_PERIOD", detail=lock["runId"])
-        run_id, now = new_id("PRUN"), self.now()
+        condition: dict[str, Any] = (
+            {
+                "ConditionExpression": "runId = :old",
+                "ExpressionAttributeValues": to_item({":old": lock["runId"]}),
+            }
+            if lock
+            else {"ConditionExpression": "attribute_not_exists(PK)"}
+        )
         self._transact(
             [
                 {
                     "Put": {
                         "TableName": self.table,
                         "Item": {**lock_key, **to_item({"runId": run_id})},
-                        **(
-                            {
-                                "ConditionExpression": "runId = :old",
-                                "ExpressionAttributeValues": to_item({":old": lock["runId"]}),
-                            }
-                            if lock
-                            else {"ConditionExpression": "attribute_not_exists(PK)"}
-                        ),
+                        **condition,
                     }
                 },
                 {
@@ -185,16 +249,7 @@ class Payroll:
                         "TableName": self.table,
                         "Item": {
                             **key(run_pk(sid, run_id), "META"),
-                            **to_item(
-                                {
-                                    "runId": run_id,
-                                    "period": period,
-                                    "runStatus": "COMPUTING",
-                                    "oneOffs": "[]",
-                                    "createdBy": actor,
-                                    "createdAt": iso_ms(now),
-                                }
-                            ),
+                            **to_item(meta | {"runType": "REGULAR"}),
                         },
                     }
                 },
@@ -300,15 +355,30 @@ class Payroll:
         exceptions: list[dict[str, str]] = []
         totals = {"grossMinor": 0, "netMinor": 0, "deductionsMinor": 0, "employerCostMinor": 0}
         count = 0
-        for profile in query_all(self.dynamodb, self.table, profiles_pk(sid)):
+        correction = run.get("runType") == "CORRECTION"
+        profiles = query_all(self.dynamodb, self.table, profiles_pk(sid))
+        if correction:
+            # Only one-off lines: base 0, no allowances or recurring rules (all already paid).
+            profiles = [
+                {"SK": s, "startDate": first.isoformat(), "baseMonthlyMinor": 0}
+                for s in run.get("staffIds", [])
+            ]
+            grades, rules, authorisations = {}, {}, []
+        for profile in profiles:
             start, end = date.fromisoformat(profile["startDate"]), profile.get("endDate")
             if start > last or (end and date.fromisoformat(end) < first):
                 continue
             staff_id = profile["SK"]
+            if correction and not any(o["staffId"] == staff_id for o in one_offs):
+                exceptions.append({"staffId": staff_id, "code": "NO_CORRECTION_LINES"})
+                continue
             try:
+                # Explicitly "is it set": a correction's base of 0 mustn't fall through to a grade.
+                own_base = profile.get("baseMonthlyMinor")
                 base = (
-                    profile.get("baseMonthlyMinor")
-                    or grades[profile["payGradeCode"]]["baseMonthlyMinor"]
+                    own_base
+                    if own_base is not None
+                    else grades[profile["payGradeCode"]]["baseMonthlyMinor"]
                 )
                 staff_rules = [rules[r] for r in profile.get("deductionRuleIds", []) if r in rules]
                 fees = [a for a in authorisations if a["staffId"] == staff_id]

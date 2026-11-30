@@ -239,8 +239,8 @@ def test_payment_alarms(synthesized: Synthesized) -> None:
     assert alarms["finance-payment-disputed"]["Threshold"] == 0
     assert alarms["finance-unknown-payment-reference"]["Threshold"] == 0
     assert (
-        alarms["finance-webhook-signatures-rejected"]["Threshold"] == 3
-    )  # one forged request doesn't page
+        alarms["finance-webhook-signatures-rejected"]["Threshold"] == 5
+    )  # spec 4: "> 5 in 5 minutes"
     disputed = {
         d["Value"]
         for q in alarms["finance-payment-disputed"]["Metrics"]
@@ -260,3 +260,33 @@ def test_api_reads_payslips_only_through_their_index(synthesized: Synthesized) -
     resource = json.dumps(allows["OwnPayslips"]["Resource"])
     assert "/index/PayslipsByStaff" in resource
     assert "/index/*" not in resource
+
+
+def test_reconciliation_runs_daily_writes_encrypted_retained_reports_and_alarms(
+    synthesized: Synthesized,
+) -> None:
+    template = synthesized.finance_json
+    (rule,) = [
+        r["Properties"]
+        for r in resources_of_type(template, "AWS::Events::Rule").values()
+        if r["Properties"].get("Name") == "finance-reconciliation-daily"
+    ]
+    assert rule["ScheduleExpression"] == "cron(0 3 * * ? *)"
+    (bucket,) = list(resources_of_type(template, "AWS::S3::Bucket").values())
+    sse = bucket["Properties"]["BucketEncryption"]["ServerSideEncryptionConfiguration"][0][
+        "ServerSideEncryptionByDefault"
+    ]
+    key_id = next(k for k in resources_of_type(template, "AWS::KMS::Key"))
+    assert sse["SSEAlgorithm"] == "aws:kms"
+    assert sse["KMSMasterKeyID"] == {"Fn::GetAtt": [key_id, "Arn"]}  # the finance key
+    assert bucket["DeletionPolicy"] == "Retain"
+    assert bucket["Properties"]["PublicAccessBlockConfiguration"]["BlockPublicPolicy"] is True
+    alarms = {
+        a["Properties"]["AlarmName"]: a["Properties"]
+        for a in resources_of_type(template, "AWS::CloudWatch::Alarm").values()
+    }
+    assert alarms["finance-reconciliation-mismatch"]["Threshold"] == 0
+    assert "finance-reconciliation-failed" in alarms
+    allows = _allows(template, "finance.handlers.reconciliation_job.handler")
+    assert as_list(allows["WriteReports"]["Action"]) == ["s3:PutObject"]
+    assert "secretsmanager" not in json.dumps(allows)  # never the ledger's signing secret

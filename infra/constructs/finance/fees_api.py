@@ -53,6 +53,8 @@ ROUTES = (
     ("/fees/accounts/{studentId}/payments/{paymentId}", apigw.HttpMethod.GET),
     ("/fees/accounts/{studentId}/payers/{guardianId}", apigw.HttpMethod.PUT),
     ("/fees/accounts/{studentId}/payers/{guardianId}/revoke", apigw.HttpMethod.POST),
+    ("/fees/credit-notes", apigw.HttpMethod.POST),
+    ("/fees/credit-notes/{creditNoteId}/approve", apigw.HttpMethod.POST),
     ("/payroll/profiles/{staffId}", apigw.HttpMethod.PUT),
     ("/payroll/deduction-rules/{ruleId}", apigw.HttpMethod.PUT),
     ("/payroll/pay-grades/{code}", apigw.HttpMethod.PUT),

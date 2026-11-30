@@ -506,3 +506,76 @@ def test_a_draft_cannot_be_approved_without_being_submitted(office: Office) -> N
         == "WRONG_STATE"
     )
     assert office.run(run_id)["runStatus"] == "DRAFT"
+
+
+# --- correction runs ----------------------------------------------------------------------
+
+
+def _correction(office: Office, original: str, staff: list[str]) -> tuple[int, Any]:
+    return office.bursar(
+        "POST /payroll/runs", {"period": "2027-02", "correctionOf": original, "staffIds": staff}
+    )
+
+
+def test_a_correction_pays_only_its_one_off_lines(office: Office) -> None:
+    original = office.paid()
+    status, body = _correction(office, original, [TEACHER])
+    assert status == 202, body
+    run_id = body["runId"]
+    office.payroll.compute(SID, run_id)
+    assert {"staffId": TEACHER, "code": "NO_CORRECTION_LINES"} in office.run(run_id)["exceptions"]
+    missed = {
+        "staffId": TEACHER,
+        "code": "OVERTIME",
+        "amountMinor": 150_000,
+        "reason": "February sports day, not paid",
+    }
+    office.bursar(
+        "POST /payroll/runs/{runId}/recalculate", {"oneOffs": [missed]}, {"runId": run_id}
+    )
+    office.payroll.compute(SID, run_id)
+    run = office.run(run_id)
+    (slip,) = run["payslips"]
+    assert (slip["staffId"], slip["netMinor"]) == (
+        TEACHER,
+        150_000,
+    )  # no base pay, no recurring deductions
+    office.bursar("POST /payroll/runs/{runId}/submit", path={"runId": run_id})
+    assert office.approver("POST /payroll/runs/{runId}/approve", path={"runId": run_id})[0] == 200
+    office.bursar(
+        "POST /payroll/runs/{runId}/record-paid",
+        {"paidOn": "2027-02-27", "bankReference": "EFT-0227"},
+        {"runId": run_id},
+    )
+    assert office.postings()[f"{SID}:payslip:{run_id}:{TEACHER}:net"]["amountMinor"] == 150_000
+    periods = office.call("GET /payroll/payslips", sub=TEACHER, groups="[staff]")[1]["payslips"]
+    assert sorted(p["runId"] for p in periods) == sorted(
+        [original, run_id]
+    )  # both payslips for February
+    assert (
+        office.bursar("POST /payroll/runs/{runId}/close", path={"runId": run_id})[0] == 200
+    )  # nothing withheld
+
+
+@pytest.mark.parametrize(
+    ("setup", "staff", "error"),
+    [
+        ("approved", [TEACHER], "NOT_CORRECTABLE"),
+        ("paid", ["USR-nobody"], "INVALID_STAFF"),
+        ("paid", [], "INVALID_STAFF"),
+    ],
+)
+def test_corrections_follow_a_paid_run(
+    office: Office, setup: str, staff: list[str], error: str
+) -> None:
+    original = office.paid() if setup == "paid" else office.approved()
+    assert _correction(office, original, staff)[1]["error"] == error
+
+
+def test_corrections_dont_free_the_month(office: Office) -> None:
+    original = office.paid()
+    _correction(office, original, [TEACHER])
+    assert (
+        office.bursar("POST /payroll/runs", {"period": "2027-02"})[1]["error"]
+        == "RUN_EXISTS_FOR_PERIOD"
+    )

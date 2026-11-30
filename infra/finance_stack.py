@@ -23,6 +23,8 @@ from infra.constructs.finance.fees_api import PAYMENT_SERVICES, FeesApi
 from infra.constructs.finance.inbox import FinanceInbox
 from infra.constructs.finance.outbox_pipe import OutboxPipe
 from infra.constructs.finance.postings import LedgerPostings
+from infra.constructs.finance.reconciliation import SERVICE_NAME as RECONCILIATION_SERVICE
+from infra.constructs.finance.reconciliation import Reconciliation
 from infra.constructs.finance.tables import FinanceTables
 from infra.constructs.ingestion_bucket import bucket_arn_for_name, ingestion_bucket_name
 from infra.finance_config import FinanceConfig
@@ -90,6 +92,16 @@ class FinanceStack(Stack):
             paystack_secret_name=config.paystack_secret_name,
             paystack_callback_url=config.paystack_callback_url,
         )
+        self.reconciliation = Reconciliation(
+            self,
+            "Reconciliation",
+            table=self.tables.finance,
+            audit_table=self.tables.audit,
+            key=self.tables.key,
+            layer=self.dependencies_layer,
+            ledger_table_name=config.ledger_table_name,
+            ops_topic=ops_alerts_topic,
+        )
         self.alarms = FinanceAlarms(
             self,
             "Alarms",
@@ -122,6 +134,15 @@ class FinanceStack(Stack):
         self.alarms.add_posting_rejected_alarm(topic=ops_alerts_topic)
         self.alarms.add_count_alarm(
             topic=ops_alerts_topic,
+            name="finance-reconciliation-mismatch",
+            metric_name="ReconciliationMismatch",
+            services=(RECONCILIATION_SERVICE,),
+            threshold=0,
+            description="Our postings and the ledger disagree: see the day's report in the finance "
+            "reports bucket (reconciliation/<school>/<date>.json) before posting anything else.",
+        )
+        self.alarms.add_count_alarm(
+            topic=ops_alerts_topic,
             name="finance-payment-disputed",
             metric_name="PaymentDisputed",
             services=PAYMENT_SERVICES,
@@ -143,12 +164,13 @@ class FinanceStack(Stack):
             name="finance-webhook-signatures-rejected",
             metric_name="WebhookSignatureRejected",
             services=("finance-paystack-webhook",),
-            threshold=3,
+            threshold=5,  # spec 4: "> 5 in 5 minutes"
             description="Several Paystack webhooks failed signature checks: a wrong or rotated "
             "signing secret (scripts/set_paystack_secret.py), or forged requests.",
         )
 
         CfnOutput(self, "FinanceApiUrl", value=self.fees.url)
+        CfnOutput(self, "FinanceReportsBucketName", value=self.reconciliation.bucket.bucket_name)
         CfnOutput(self, "FinanceTableName", value=self.tables.finance.table_name)
         CfnOutput(self, "FinanceAuditTableName", value=self.tables.audit.table_name)
         CfnOutput(self, "LedgerPostingsQueueUrl", value=self.postings.queue.queue_url)
