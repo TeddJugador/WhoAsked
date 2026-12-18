@@ -171,6 +171,7 @@ class IndexerFunction(Construct):
                 batch_size=1,
                 report_batch_item_failures=True,
                 max_concurrency=INDEXER_MAX_CONCURRENCY,
+                enabled=self.node.try_get_context("pollersEnabled") == "true",
             )
         )
         Validations.of(self.function.node.default_child).acknowledge(  # type: ignore[arg-type]

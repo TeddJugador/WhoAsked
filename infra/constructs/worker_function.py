@@ -118,6 +118,7 @@ class WorkerFunction(Construct):
                 batch_size=1,
                 report_batch_item_failures=True,
                 max_concurrency=MAX_CONCURRENCY,
+                enabled=self.node.try_get_context("pollersEnabled") == "true",
             )
         )
 

@@ -354,7 +354,13 @@ class FeesApi(Construct):
             )
         )
         self.consumer.add_event_source(
-            sources.SqsEventSource(inbound_queue, batch_size=10, report_batch_item_failures=True)
+            sources.SqsEventSource(
+                inbound_queue, 
+                batch_size=10, 
+                report_batch_item_failures=True,
+                enabled=self.node.try_get_context("pollersEnabled") == "true",
+            )
+
         )
 
         # --- overdue reminders: daily ------------------------------------------------------------

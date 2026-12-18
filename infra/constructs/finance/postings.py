@@ -252,6 +252,7 @@ class LedgerPostings(Construct):
                 batch_size=1,  # a 422 check waits up to 9 s: one posting per invocation
                 report_batch_item_failures=True,
                 max_concurrency=2,  # gentle on the ledger
+                enabled=self.node.try_get_context("pollersEnabled") == "true",
             )
         )
         Validations.of(self.function.node.default_child).acknowledge(  # type: ignore[arg-type]
